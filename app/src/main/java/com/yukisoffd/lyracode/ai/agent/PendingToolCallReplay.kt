@@ -17,6 +17,18 @@ internal object PendingToolCallReplay {
         val raw = try { JSONObject(saved) } catch (error: Exception) {
             throw IllegalStateException("保存的助手消息格式错误，继续已在重放前停止", error)
         }
+        val calls = parseToolCalls(raw) ?: return null
+        val answered = history.drop(index + 1).mapNotNull { it.toolCallId }.toSet()
+        return Group(calls, answered)
+    }
+
+    /**
+     * Parses and validates the `tool_calls` array of a saved assistant message. Returns null
+     * when the message declares no tool calls (or an empty array). Malformed JSON structure,
+     * blank or duplicate ids/names, or unparseable arguments fail closed by throwing, exactly
+     * as [plan] does; [SubAgentContinuation] reuses this validation for child history.
+     */
+    internal fun parseToolCalls(raw: JSONObject): List<ToolCall>? {
         if (!raw.has("tool_calls") || raw.isNull("tool_calls")) return null
         val array = raw.optJSONArray("tool_calls") ?: error("保存的工具调用格式错误")
         val calls = mutableListOf<ToolCall>()
@@ -33,8 +45,7 @@ internal object PendingToolCallReplay {
             calls.add(ToolCall(id, name, parsed, arguments))
         }
         if (calls.isEmpty()) return null
-        val answered = history.drop(index + 1).mapNotNull { it.toolCallId }.toSet()
-        return Group(calls, answered)
+        return calls
     }
 
     // Callers pass only calls already filtered by the batch's persisted call id. Fail closed:

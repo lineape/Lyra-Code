@@ -10,12 +10,15 @@ import android.net.Uri
 import android.os.Environment
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.yukisoffd.lyracode.ai.FAILED_PARTIAL_ASSISTANT_KEY
+import com.yukisoffd.lyracode.ai.LOCAL_REQUEST_ERROR_KEY
 import com.yukisoffd.lyracode.data.*
 import com.yukisoffd.lyracode.workspace.NativeFileManager
 import com.yukisoffd.lyracode.workspace.TextBackupStore
 import com.yukisoffd.lyracode.workspace.WorkspaceManager
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONObject
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
@@ -50,7 +53,7 @@ class SubAgentRecoveryInstrumentedTest {
         }
         assertTrue(path.isFile)
         ConversationStore(isolated).use { store ->
-            assertEquals(14, store.readableDatabase.version)
+            assertEquals(15, store.readableDatabase.version)
             assertEquals("history before upgrade", store.message(message)?.content)
             assertNotNull(store.conversation(conversation))
             store.beginSubAgentBatch(conversation, "migrated", message, listOf(seed(0, false)))
@@ -86,8 +89,10 @@ class SubAgentRecoveryInstrumentedTest {
         }
         ConversationStore(isolated).use { store ->
             val batch = requireNotNull(store.openSubAgentBatch(parent))
-            assertEquals(14, store.readableDatabase.version)
+            assertEquals(15, store.readableDatabase.version)
             assertEquals("", batch.toolCallId)
+            assertEquals(0L, batch.tasks.single().previousChildConversationId)
+            assertEquals("", batch.tasks.single().restartReasonCode)
             assertEquals(user, batch.userMessageId)
             assertEquals("task 0", batch.tasks.single().taskText)
             assertEquals("saved version-13 turn", store.message(user)?.content)
@@ -104,7 +109,7 @@ class SubAgentRecoveryInstrumentedTest {
         }
     }
 
-    @Test fun version13DowngradeIsRejectedWithoutDamagingVersion14History() = withDatabase { isolated, _ ->
+    @Test fun version13DowngradeIsRejectedWithoutDamagingVersion15History() = withDatabase { isolated, _ ->
         var message = 0L
         ConversationStore(isolated).use { store ->
             val parent = store.createConversation("test", "test")
@@ -115,11 +120,99 @@ class SubAgentRecoveryInstrumentedTest {
             override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = error("Downgrade expected")
         }.use { legacy ->
             val error = assertThrows(SQLiteException::class.java) { legacy.writableDatabase }
-            assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("14 to 13"))
+            assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("15 to 13"))
         }
         ConversationStore(isolated).use { store ->
-            assertEquals(14, store.readableDatabase.version)
+            assertEquals(15, store.readableDatabase.version)
             assertEquals("keep after rejected downgrade", store.message(message)?.content)
+        }
+    }
+
+    @Test fun failedPartialRewriteWritesBothRowsWithDurableMarkerInOneTransaction() = withDatabase { isolated, _ ->
+        ConversationStore(isolated).use { store ->
+            val conversation = store.createConversation("test", "test")
+            val partial = store.addMessage(conversation, "assistant", "partial text", profileId = "p", model = "m")
+            val failedPartialRaw = JSONObject()
+                .put("role", "assistant")
+                .put("content", "partial text")
+                .put(FAILED_PARTIAL_ASSISTANT_KEY, true)
+                .toString()
+            val localErrorRaw = JSONObject()
+                .put("role", "assistant")
+                .put("content", "Request interrupted: network error")
+                .put(LOCAL_REQUEST_ERROR_KEY, true)
+                .toString()
+            val errorId = store.rewriteFailedPartialAndAppendLocalError(
+                partialMessageId = partial,
+                conversationId = conversation,
+                failedPartialRaw = failedPartialRaw,
+                localErrorContent = "Request interrupted: network error",
+                localErrorRaw = localErrorRaw,
+                profileId = "p",
+                model = "m",
+            )
+            assertTrue(errorId > partial)
+            val messages = store.messages(conversation)
+            assertEquals(2, messages.size)
+            assertEquals(partial, messages[0].id)
+            assertTrue(JSONObject(messages[0].rawJson!!).optBoolean(FAILED_PARTIAL_ASSISTANT_KEY))
+            assertEquals(errorId, messages[1].id)
+            assertTrue(JSONObject(messages[1].rawJson!!).optBoolean(LOCAL_REQUEST_ERROR_KEY))
+        }
+    }
+
+    @Test fun failedPartialRewriteRollsBackWhenTargetRowIsMissing() = withDatabase { isolated, _ ->
+        ConversationStore(isolated).use { store ->
+            val conversation = store.createConversation("test", "test")
+            val before = store.messages(conversation).size
+            assertThrows(IllegalStateException::class.java) {
+                store.rewriteFailedPartialAndAppendLocalError(
+                    partialMessageId = 999_999L,
+                    conversationId = conversation,
+                    failedPartialRaw = "{}",
+                    localErrorContent = "Request interrupted",
+                    localErrorRaw = "{}",
+                    profileId = "p",
+                    model = "m",
+                )
+            }
+            assertEquals(before, store.messages(conversation).size)
+        }
+    }
+
+    @Test fun restartProvenancePersistsBeforeChildReplacementAndSurvivesReopening() = withDatabase { isolated, _ ->
+        var parent = 0L
+        var user = 0L
+        var originalChild = 0L
+        var replacementChild = 0L
+        ConversationStore(isolated).use { store ->
+            parent = store.createConversation("test", "test")
+            user = store.addMessage(parent, "user", "perform tasks")
+            originalChild = store.createConversation("test", "test", mode = ConversationStore.MODE_SUBAGENT)
+            replacementChild = store.createConversation("test", "test", mode = ConversationStore.MODE_SUBAGENT)
+            store.beginSubAgentBatch(parent, "restart-batch", user, listOf(seed(0, true)))
+            store.attachSubAgentTaskChild(parent, "restart-batch", 0, originalChild)
+            store.attachSubAgentTaskChild(
+                parent, "restart-batch", 0, replacementChild,
+                previousChildConversationId = originalChild,
+                restartReasonCode = "agent_mismatch",
+                restartReason = "assignment changed",
+            )
+        }
+        ConversationStore(isolated).use { store ->
+            val row = requireNotNull(store.openSubAgentBatch(parent)).tasks.single()
+            assertEquals(replacementChild, row.childConversationId)
+            assertEquals(originalChild, row.previousChildConversationId)
+            assertEquals("agent_mismatch", row.restartReasonCode)
+            assertEquals("assignment changed", row.restartReason)
+            // A later attach of the same replacement child must not erase the provenance.
+            store.attachSubAgentTaskChild(parent, "restart-batch", 0, replacementChild)
+        }
+        ConversationStore(isolated).use { store ->
+            val row = requireNotNull(store.openSubAgentBatch(parent)).tasks.single()
+            assertEquals(originalChild, row.previousChildConversationId)
+            assertEquals("agent_mismatch", row.restartReasonCode)
+            assertEquals("assignment changed", row.restartReason)
         }
     }
 

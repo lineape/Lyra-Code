@@ -2,6 +2,7 @@ package com.yukisoffd.lyracode
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.yukisoffd.lyracode.ai.buildSubAgentTaskPrompt
 import com.yukisoffd.lyracode.data.*
 import com.yukisoffd.lyracode.interaction.agent.DeviceAgentFactory
 import com.yukisoffd.lyracode.webaccess.WebAccessHttp
@@ -56,6 +57,9 @@ class SubAgentReplayInstrumentedTest {
 
     private fun arguments() = JSONObject().put("tasks", JSONArray().put(JSONObject()
         .put("task", task).put("read_only", true).put("write_paths", JSONArray()).put("sub_agent_id", "fixture")))
+
+    /** Uses the production prompt helper so saved-history matching cannot drift. */
+    private fun childPrompt(taskText: String): String = buildSubAgentTaskPrompt(taskText, "", "")
 
     private fun seed(store: ConversationStore, profile: ApiProfile, savedAt: Long, savedCall: String): Pair<Long, Long> {
         val parent = store.createConversation(profile.id, profile.selectedModel)
@@ -118,6 +122,169 @@ class SubAgentReplayInstrumentedTest {
         assertEquals("saved-child-answer", store.messages(child).last().content)
         assertEquals(1, store.messages(parent).count { it.role == "tool" && it.toolCallId == "saved-call" })
         assertEquals(ConversationStore.STATUS_IDLE, store.conversation(parent)?.status)
+    }
+
+    @Test fun unfinishedReadOnlyChildContinuesFromSavedHistoryWithStableSnapshot() = withFixture { settings, store, profile, provider ->
+        val savedCall = "saved-continuation-call"
+        val parent = store.createConversation(profile.id, profile.selectedModel)
+        val user = store.addMessage(parent, "user", "complete the saved batch")
+        val child = store.createConversation(profile.id, profile.selectedModel, mode = ConversationStore.MODE_SUBAGENT)
+        store.addMessage(child, "user", childPrompt(task), profileId = profile.id, model = profile.selectedModel)
+        val savedReadCall = JSONObject().put("id", "saved-read-call").put("type", "function")
+            .put("function", JSONObject().put("name", "read_file").put("arguments", JSONObject().put("path", "notes.txt").toString()))
+        val replayReadCall = JSONObject().put("id", "replayed-read-call").put("type", "function")
+            .put("function", JSONObject().put("name", "read_file").put("arguments", JSONObject().put("path", "other.txt").toString()))
+        store.addMessage(
+            child, "assistant", "", profileId = profile.id, model = profile.selectedModel,
+            rawJson = JSONObject().put("role", "assistant").put("content", "")
+                .put("tool_calls", JSONArray().put(savedReadCall).put(replayReadCall)).toString(),
+        )
+        store.addMessage(
+            child, "tool", "saved-tool-result-42", profileId = profile.id,
+            model = profile.selectedModel, toolCallId = "saved-read-call",
+        )
+        // The process died while the following assistant turn was streaming, after the first
+        // result landed and before the replay-safe second call persisted its result.
+        store.addMessage(child, "assistant", "")
+        store.setConversationMeta(child, status = ConversationStore.STATUS_RUNNING)
+        store.beginSubAgentBatch(parent, batchId, user,
+            listOf(SubAgentTaskSeed(0, task, emptyList(), true, "", "", "fixture")), toolCallId = savedCall)
+        store.attachSubAgentTaskChild(parent, batchId, 0, child)
+        val parentCall = JSONObject().put("id", savedCall).put("type", "function")
+            .put("function", JSONObject().put("name", "run_sub_agents").put("arguments", arguments().toString()))
+        store.addMessage(parent, "assistant", "", rawJson = JSONObject().put("role", "assistant")
+            .put("content", "").put("tool_calls", JSONArray().put(parentCall)).toString())
+        val before = store.messages(child).map { Triple(it.id, it.role, it.content) }.take(3)
+
+        val agent = DeviceAgentFactory.create(context, settings, store, workspaceUri = null)
+        runBlocking { withTimeout(15_000) { agent.continueConversation(parent, profile, profile.selectedModel) {} } }
+
+        assertTrue(provider.errors.toString(), provider.errors.isEmpty())
+        val after = store.messages(child)
+        assertEquals(before, after.map { Triple(it.id, it.role, it.content) }.take(3))
+        assertTrue(after.none { it.role == "assistant" && it.content.isBlank() && it.rawJson == null })
+        assertEquals(1, after.count { it.role == "tool" && it.toolCallId == "saved-read-call" })
+        assertEquals(1, after.count { it.role == "tool" && it.toolCallId == "replayed-read-call" })
+        assertEquals("parent-done", after.last().content)
+        assertEquals(ConversationStore.STATUS_IDLE, store.conversation(child)?.status)
+
+        val childRequest = provider.requests.firstOrNull { body ->
+            val messages = body.optJSONArray("messages") ?: return@firstOrNull false
+            var saved = false
+            var replayed = false
+            for (index in 0 until messages.length()) {
+                val message = messages.getJSONObject(index)
+                if (message.optString("role") != "tool") continue
+                if (message.optString("tool_call_id") == "saved-read-call" &&
+                    message.optString("content") == "saved-tool-result-42"
+                ) saved = true
+                if (message.optString("tool_call_id") == "replayed-read-call" &&
+                    message.optString("content").isNotBlank()
+                ) replayed = true
+            }
+            saved && replayed
+        }
+        assertNotNull("provider never received both saved and replayed child tool results: ${provider.requests}", childRequest)
+
+        val delivered = store.messages(parent).single { it.role == "tool" && it.toolCallId == savedCall }
+        val result = payload(delivered.content)
+        val taskResult = result.getJSONArray("results").getJSONObject(0)
+        assertTrue(taskResult.toString(), taskResult.getBoolean("continued"))
+        assertEquals(child, taskResult.getLong("continued_child_conversation_id"))
+        assertEquals(1, taskResult.getInt("retained_tool_results"))
+        val replayedTools = taskResult.getJSONArray("replayed_tool_calls")
+        assertTrue((0 until replayedTools.length()).any { replayedTools.optString(it) == "read_file" })
+        assertEquals("parent-done", taskResult.getString("result"))
+        assertEquals(1, result.getJSONArray("continued_task_indexes").getInt(0))
+        assertNull(store.openSubAgentBatch(parent))
+        assertEquals(1, store.messages(parent).count { it.role == "tool" && it.toolCallId == savedCall })
+    }
+
+    @Test fun changedChildModelRestartsWithExplicitReasonMetadata() = withFixture { settings, store, profile, provider ->
+        val savedCall = "saved-mismatch-call"
+        val parent = store.createConversation(profile.id, profile.selectedModel)
+        val user = store.addMessage(parent, "user", "complete the saved batch")
+        val oldChild = store.createConversation(profile.id, "old-model", mode = ConversationStore.MODE_SUBAGENT)
+        store.addMessage(oldChild, "user", childPrompt(task), profileId = profile.id, model = "old-model")
+        store.addMessage(oldChild, "assistant", "half an answer", profileId = profile.id, model = "old-model")
+        store.setConversationMeta(oldChild, status = ConversationStore.STATUS_RUNNING)
+        store.beginSubAgentBatch(parent, batchId, user,
+            listOf(SubAgentTaskSeed(0, task, emptyList(), true, "", "", "fixture")), toolCallId = savedCall)
+        store.attachSubAgentTaskChild(parent, batchId, 0, oldChild)
+        val parentCall = JSONObject().put("id", savedCall).put("type", "function")
+            .put("function", JSONObject().put("name", "run_sub_agents").put("arguments", arguments().toString()))
+        store.addMessage(parent, "assistant", "", rawJson = JSONObject().put("role", "assistant")
+            .put("content", "").put("tool_calls", JSONArray().put(parentCall)).toString())
+        val oldBefore = store.messages(oldChild).map { Triple(it.id, it.role, it.content) }
+
+        val agent = DeviceAgentFactory.create(context, settings, store, workspaceUri = null)
+        runBlocking { withTimeout(15_000) { agent.continueConversation(parent, profile, profile.selectedModel) {} } }
+
+        assertTrue(provider.errors.toString(), provider.errors.isEmpty())
+        assertEquals(oldBefore, store.messages(oldChild).map { Triple(it.id, it.role, it.content) })
+        val delivered = store.messages(parent).single { it.role == "tool" && it.toolCallId == savedCall }
+        val result = payload(delivered.content)
+        val taskResult = result.getJSONArray("results").getJSONObject(0)
+        assertTrue(taskResult.toString(), taskResult.getBoolean("restarted"))
+        assertFalse(taskResult.optBoolean("continued", false))
+        assertEquals("agent_mismatch", taskResult.getString("restart_reason_code"))
+        assertEquals(oldChild, taskResult.getLong("prior_child_conversation_id"))
+        assertTrue(taskResult.getString("restart_reason").contains("old-model"))
+        assertEquals("parent-done", taskResult.getString("result"))
+        assertEquals(1, result.getJSONArray("restarted_task_indexes").getInt(0))
+        assertTrue(result.getJSONObject("restart_reasons").has("1"))
+        store.readableDatabase.rawQuery(
+            "SELECT previous_child_conversation_id, restart_reason_code, restart_reason" +
+                " FROM sub_agent_tasks WHERE parent_conversation_id=? AND batch_id=?",
+            arrayOf(parent.toString(), batchId),
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(oldChild, cursor.getLong(0))
+            assertEquals("agent_mismatch", cursor.getString(1))
+            assertTrue(cursor.getString(2).contains("old-model"))
+        }
+        assertNull(store.openSubAgentBatch(parent))
+    }
+
+    @Test fun replacementChildKeepsPersistedRestartProvenanceAfterDeathBeforeDelivery() = withFixture { settings, store, profile, provider ->
+        val savedCall = "saved-provenance-call"
+        val parent = store.createConversation(profile.id, profile.selectedModel)
+        val user = store.addMessage(parent, "user", "complete the saved batch")
+        val priorChild = store.createConversation(profile.id, profile.selectedModel, mode = ConversationStore.MODE_SUBAGENT)
+        val replacement = store.createConversation(profile.id, profile.selectedModel, mode = ConversationStore.MODE_SUBAGENT)
+        store.addMessage(replacement, "user", childPrompt(task), profileId = profile.id, model = profile.selectedModel)
+        store.addMessage(replacement, "assistant", "half an answer", profileId = profile.id, model = profile.selectedModel)
+        store.setConversationMeta(replacement, status = ConversationStore.STATUS_RUNNING)
+        store.beginSubAgentBatch(parent, batchId, user,
+            listOf(SubAgentTaskSeed(0, task, emptyList(), true, "", "", "fixture")), toolCallId = savedCall)
+        store.attachSubAgentTaskChild(
+            parent, batchId, 0, replacement,
+            previousChildConversationId = priorChild,
+            restartReasonCode = "agent_mismatch",
+            restartReason = "assignment changed",
+        )
+        val parentCall = JSONObject().put("id", savedCall).put("type", "function")
+            .put("function", JSONObject().put("name", "run_sub_agents").put("arguments", arguments().toString()))
+        store.addMessage(parent, "assistant", "", rawJson = JSONObject().put("role", "assistant")
+            .put("content", "").put("tool_calls", JSONArray().put(parentCall)).toString())
+
+        val agent = DeviceAgentFactory.create(context, settings, store, workspaceUri = null)
+        runBlocking { withTimeout(15_000) { agent.continueConversation(parent, profile, profile.selectedModel) {} } }
+
+        assertTrue(provider.errors.toString(), provider.errors.isEmpty())
+        assertEquals("parent-done", store.messages(replacement).last().content)
+        val delivered = store.messages(parent).single { it.role == "tool" && it.toolCallId == savedCall }
+        val result = payload(delivered.content)
+        val taskResult = result.getJSONArray("results").getJSONObject(0)
+        assertTrue(taskResult.toString(), taskResult.getBoolean("continued"))
+        assertTrue(taskResult.toString(), taskResult.getBoolean("restarted"))
+        assertEquals(replacement, taskResult.getLong("continued_child_conversation_id"))
+        assertEquals("agent_mismatch", taskResult.getString("restart_reason_code"))
+        assertEquals("assignment changed", taskResult.getString("restart_reason"))
+        assertEquals(priorChild, taskResult.getLong("prior_child_conversation_id"))
+        assertEquals(1, result.getJSONArray("continued_task_indexes").getInt(0))
+        assertEquals(1, result.getJSONArray("restarted_task_indexes").getInt(0))
+        assertEquals("assignment changed", result.getJSONObject("restart_reasons").getString("1"))
     }
 
     private class ParentProvider : AutoCloseable {

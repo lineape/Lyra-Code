@@ -3424,8 +3424,8 @@ class OpenAiAgent(
             )
         }
         val newRestartPrevious = fallbackRestart?.let { previousChildId ?: 0L }
-        val newRestartCode = fallbackRestart?.outcome?.reason?.code
-        val newRestartDetail = fallbackRestart?.outcome?.detail
+        val newRestartCode = fallbackRestart?.reason?.code
+        val newRestartDetail = fallbackRestart?.detail
         val durableProvenance = resolveRestartProvenance(fallbackRestart, previousChildId, storedBefore)
         conversationStore.attachSubAgentTaskChild(
             parentConversationId,

@@ -899,17 +899,15 @@ class OpenAiAgent(
                         failedMessage.thinking,
                         emptyList(),
                     ).put(FAILED_PARTIAL_ASSISTANT_KEY, true).toString()
-                    conversationStore.writableDatabase.transaction {
-                        conversationStore.updateMessage(activeAssistantId, rawJson = failedPartialRaw)
-                        conversationStore.addMessage(
-                            conversationId,
-                            "assistant",
-                            finalError,
-                            profileId = profile.id,
-                            model = model,
-                            rawJson = localErrorRaw,
-                        )
-                    }
+                    conversationStore.rewriteFailedPartialAndAppendLocalError(
+                        partialMessageId = activeAssistantId,
+                        conversationId = conversationId,
+                        failedPartialRaw = failedPartialRaw,
+                        localErrorContent = finalError,
+                        localErrorRaw = localErrorRaw,
+                        profileId = profile.id,
+                        model = model,
+                    )
                 }
             }
             onUpdate(ChatUpdate(finalError, "", finalError, errorMessageId))
@@ -2676,10 +2674,12 @@ class OpenAiAgent(
             if (toolName == "run_sub_agents") {
                 return "ERROR: SUB_AGENT_RECURSION_BLOCKED\nSub-agents cannot create or delegate to more sub-agents. Return the gap to the parent agent."
             }
-            if (toolName in SUB_AGENT_WORKSPACE_MUTATION_TOOLS && subAgentContexts[conversationId]?.readOnly != false) {
+            val readOnly = subAgentContexts[conversationId]?.readOnly != false
+            if (readOnly && toolName in SUB_AGENT_WORKSPACE_MUTATION_TOOLS) {
                 return "ERROR: SUB_AGENT_READ_ONLY\nThis sub-agent has no mutating assignment. Return the required change to the parent agent."
             }
-            if (toolName !in SUB_AGENT_ALLOWED_TOOLS) {
+            val allowed = if (readOnly) SUB_AGENT_READ_ONLY_TOOLS else SUB_AGENT_ALLOWED_TOOLS
+            if (toolName !in allowed) {
                 return "ERROR: SUB_AGENT_TOOL_BLOCKED\n$toolName is outside the restricted sub-agent tool set. Use an allowed read tool or return the required parent action."
             }
             return null
@@ -3191,7 +3191,7 @@ class OpenAiAgent(
             SubAgentContinuation.analyze(
                 messages = conversationStore.messages(childId),
                 taskReadOnly = row.readOnly,
-                expectedPrompt = buildSubAgentPrompt(
+                expectedPrompt = buildSubAgentTaskPrompt(
                     taskText = row.taskText,
                     capabilityHint = row.capabilityHint,
                     expectedOutput = row.expectedOutput,
@@ -3353,7 +3353,6 @@ class OpenAiAgent(
         val task = tasks[index]
         onStatus("")
         val assignedProfile = settings.profiles().firstOrNull { it.id == agentConfig.profileId }
-        val assignedModel = assignedProfile?.let { agentConfig.model.ifBlank { it.selectedModel } } ?: agentConfig.model
         var continuationPlan: SubAgentContinuation.Outcome.Resume? = null
         var continuationChildId: Long? = null
         var continuationProfile: ApiProfile? = null
@@ -3381,37 +3380,26 @@ class OpenAiAgent(
                 }
                 else -> {
                     val existingProfile = settings.profiles().firstOrNull { it.id == existing.profileId }
-                    val mismatch = when {
-                        existingProfile == null -> SubAgentContinuation.Outcome.Restart(
-                            SubAgentContinuation.Reason.PROFILE_MISSING,
-                            "The original child's model profile '${existing.profileId}' no longer exists.",
-                        )
-                        assignedProfile == null -> SubAgentContinuation.Outcome.Restart(
-                            SubAgentContinuation.Reason.PROFILE_MISSING,
-                            "The assigned sub-agent model profile '${agentConfig.profileId}' no longer exists; " +
-                                "the original child was not continued.",
-                        )
-                        else -> continuationIdentityMismatch(
-                            existing.profileId,
-                            existing.model,
-                            assignedProfile.id,
-                            assignedModel,
-                        )
-                    }
-                    if (mismatch == null && existingProfile != null && assignedProfile != null) {
-                        continuationPlan = action.outcome
-                        continuationChildId = childId
-                        continuationProfile = existingProfile
-                        continuationModel = existing.model.ifBlank {
-                            agentConfig.model.ifBlank { existingProfile.selectedModel }
+                    val assignment = decideContinuationAssignment(
+                        existingProfileId = existing.profileId,
+                        existingModel = existing.model,
+                        existingProfileExists = existingProfile != null,
+                        assignedProfileId = agentConfig.profileId,
+                        assignedProfileSelectedModel = assignedProfile?.selectedModel,
+                        assignedProfileExists = assignedProfile != null,
+                        assignedConfigModel = agentConfig.model,
+                    )
+                    when (assignment) {
+                        is ContinuationAssignment.Continue -> {
+                            continuationPlan = action.outcome
+                            continuationChildId = childId
+                            continuationProfile = existingProfile
+                            continuationModel = assignment.model
                         }
-                    } else {
-                        previousChildId = childId
-                        fallbackRestart = mismatch ?: SubAgentContinuation.Outcome.Restart(
-                            SubAgentContinuation.Reason.PROFILE_MISSING,
-                            "The assigned sub-agent model profile '${agentConfig.profileId}' no longer exists; " +
-                                "the original child was not continued.",
-                        )
+                        is ContinuationAssignment.Restart -> {
+                            previousChildId = childId
+                            fallbackRestart = assignment.outcome
+                        }
                     }
                 }
             }
@@ -3419,16 +3407,7 @@ class OpenAiAgent(
         val profile = continuationProfile ?: assignedProfile
         if (profile == null) {
             conversationStore.setSubAgentTaskStatus(parentConversationId, batchId, index, SubAgentTaskStatus.FAILED)
-            val error = subAgentError(index, agentConfig, task, "Model profile does not exist: ${agentConfig.profileId}")
-            fallbackRestart?.let { restart ->
-                error
-                    .put("continued", false)
-                    .put("restarted", false)
-                    .put("restart_reason_code", restart.reason.code)
-                    .put("restart_reason", restart.detail)
-                    .put("prior_child_conversation_id", previousChildId ?: 0L)
-            }
-            return error
+            return subAgentError(index, agentConfig, task, "Model profile does not exist: ${agentConfig.profileId}")
         }
         val model = continuationModel ?: agentConfig.model.ifBlank { profile.selectedModel }
         val continuing = continuationPlan != null && continuationChildId != null
@@ -3468,7 +3447,11 @@ class OpenAiAgent(
         )
         var persistedStatus = SubAgentTaskStatus.FAILED
         try {
-            val prompt = buildSubAgentPrompt(task)
+            // The stored row fields are the single source for saved-history prompt identity, so a
+            // whitespace-only reissue cannot make a replacement child's prompt drift from its row.
+            val prompt = storedBefore?.let {
+                buildSubAgentTaskPrompt(it.taskText, it.capabilityHint, it.expectedOutput)
+            } ?: buildSubAgentTaskPrompt(task.task, task.capabilityHint, task.expectedOutput)
             // A child is idle from creation until the loop ends. Mark it running before the
             // loop so a process death mid-turn is visible to the resume planner: runLoop writes
             // idle only after the final message, so idle then means finished and running means
@@ -3643,9 +3626,6 @@ class OpenAiAgent(
         val leastUsedAgents = candidates.filter { usage(it) == leastUsed }
         return leastUsedAgents[taskIndex % leastUsedAgents.size]
     }
-
-    private fun buildSubAgentPrompt(task: SubAgentTask): String =
-        buildSubAgentTaskPrompt(task.task, task.capabilityHint, task.expectedOutput)
 
     private fun subAgentError(index: Int, agent: SubAgentConfig, task: SubAgentTask, error: String): JSONObject {
         return JSONObject()
@@ -4602,7 +4582,7 @@ class OpenAiAgent(
     private fun allowedToolNamesFor(conversationId: Long): Set<String>? {
         if (!isSubAgentConversation(conversationId)) return null
         return if (subAgentContexts[conversationId]?.readOnly != false) {
-            SUB_AGENT_ALLOWED_TOOLS - SUB_AGENT_WORKSPACE_MUTATION_TOOLS
+            SUB_AGENT_READ_ONLY_TOOLS
         } else {
             SUB_AGENT_ALLOWED_TOOLS
         }

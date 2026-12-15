@@ -1091,6 +1091,62 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
         conversationId?.let { setConversationMeta(it) }
     }
 
+    /**
+     * Rewrites a failed partial assistant row with a durable failure marker and appends the local
+     * request-error row in one transaction. Both writes are verified and throw on failure, so the
+     * transaction rolls back rather than committing only the marked partial.
+     */
+    fun rewriteFailedPartialAndAppendLocalError(
+        partialMessageId: Long,
+        conversationId: Long,
+        failedPartialRaw: String,
+        localErrorContent: String,
+        localErrorRaw: String,
+        profileId: String,
+        model: String,
+    ): Long {
+        val now = System.currentTimeMillis()
+        val storedContent = messageContentForStorage(localErrorContent)
+        val db = writableDatabase
+        var errorId = 0L
+        db.beginTransaction()
+        try {
+            val updated = db.update(
+                "messages",
+                ContentValues().apply { put("raw_json", failedPartialRaw) },
+                "id=? AND conversation_id=? AND role='assistant'",
+                arrayOf(partialMessageId.toString(), conversationId.toString()),
+            )
+            check(updated == 1) {
+                "Failed partial assistant message $partialMessageId in conversation $conversationId could not be rewritten"
+            }
+            errorId = db.insertOrThrow(
+                "messages",
+                null,
+                ContentValues().apply {
+                    put("conversation_id", conversationId)
+                    put("role", "assistant")
+                    put("content", storedContent)
+                    put("thinking", "")
+                    put("profile_id", profileId)
+                    put("model", model)
+                    putNull("tool_call_id")
+                    put("raw_json", localErrorRaw)
+                    put("tokens_per_second", 0.0)
+                    put("deepseek_cache_hit_rate", -1.0)
+                    put("created_at", now)
+                },
+            )
+            check(errorId > 0L) { "Local request error message could not be inserted" }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        setConversationMeta(conversationId)
+        recordUsageMessageEvent(errorId, conversationId, "assistant", now)
+        return errorId
+    }
+
     fun message(id: Long): ChatMessage? = readMessages("id=?", arrayOf(id.toString())).firstOrNull()
 
     /**

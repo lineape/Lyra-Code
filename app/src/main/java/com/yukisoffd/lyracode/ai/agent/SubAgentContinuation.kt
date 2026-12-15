@@ -57,9 +57,40 @@ internal val SUB_AGENT_WORKSPACE_MUTATION_TOOLS: Set<String> = setOf(
     "rename_move",
 )
 
-/** The read-only sub-agent tool set; only these names are replay-safe for read-only continuation. */
-internal val SUB_AGENT_READ_ONLY_TOOLS: Set<String> =
-    SUB_AGENT_ALLOWED_TOOLS - SUB_AGENT_WORKSPACE_MUTATION_TOOLS
+/**
+ * The read-only sub-agent tool set. Explicitly enumerated so a newly allowed sub-agent tool is
+ * not replay-safe until it is classified here; the unit test asserts it equals
+ * [SUB_AGENT_ALLOWED_TOOLS] - [SUB_AGENT_WORKSPACE_MUTATION_TOOLS].
+ */
+internal val SUB_AGENT_READ_ONLY_TOOLS: Set<String> = setOf(
+    "list_directory",
+    "read_file",
+    "read_file_lines",
+    "global_list_directory",
+    "global_read_file",
+    "global_read_file_lines",
+    "search_files",
+    "global_search_files",
+    "get_file_info",
+    "list_skill_files",
+    "read_skill_file",
+    "web_search",
+    "read_web_page",
+    "mark_web_sources",
+    "get_current_time",
+    "get_current_location",
+    "get_device_hardware_info",
+    "list_installed_apps",
+    "get_mini_server_status",
+    "read_mini_server_logs",
+    "list_ssh_servers",
+    "list_webdav_servers",
+    "webdav_list",
+    "webdav_search",
+    "list_file_transfer_servers",
+    "file_transfer_list",
+    "file_transfer_search",
+)
 
 internal fun ChatMessage.isFailedPartialAssistantMessage(): Boolean {
     if (role != "assistant") return false
@@ -84,6 +115,49 @@ internal fun continuationIdentityMismatch(
             "to '$assignedProfileId/$assignedModel'; the task was restarted instead of continuing under a " +
             "different model assignment.",
     )
+}
+
+/** Assignment decision for continuing an original child under the freshly assigned profile/model. */
+internal sealed interface ContinuationAssignment {
+    data class Continue(val model: String) : ContinuationAssignment
+    data class Restart(val outcome: SubAgentContinuation.Outcome.Restart) : ContinuationAssignment
+}
+
+/**
+ * Decides whether the original child can continue under the currently assigned sub-agent model.
+ * Missing original profile, missing assigned profile, and profile/model mismatch all fail closed
+ * with an explicit restart reason; both-missing reports the missing original profile first.
+ */
+internal fun decideContinuationAssignment(
+    existingProfileId: String,
+    existingModel: String,
+    existingProfileExists: Boolean,
+    assignedProfileId: String,
+    assignedProfileSelectedModel: String?,
+    assignedProfileExists: Boolean,
+    assignedConfigModel: String,
+): ContinuationAssignment {
+    if (!existingProfileExists) {
+        return ContinuationAssignment.Restart(
+            SubAgentContinuation.Outcome.Restart(
+                SubAgentContinuation.Reason.PROFILE_MISSING,
+                "The original child's model profile '$existingProfileId' no longer exists.",
+            ),
+        )
+    }
+    if (!assignedProfileExists || assignedProfileSelectedModel == null) {
+        return ContinuationAssignment.Restart(
+            SubAgentContinuation.Outcome.Restart(
+                SubAgentContinuation.Reason.PROFILE_MISSING,
+                "The assigned sub-agent model profile '$assignedProfileId' no longer exists; " +
+                    "the original child was not continued.",
+            ),
+        )
+    }
+    val assignedModel = assignedConfigModel.ifBlank { assignedProfileSelectedModel }
+    val mismatch = continuationIdentityMismatch(existingProfileId, existingModel, assignedProfileId, assignedModel)
+    if (mismatch != null) return ContinuationAssignment.Restart(mismatch)
+    return ContinuationAssignment.Continue(existingModel.ifBlank { assignedConfigModel.ifBlank { assignedProfileSelectedModel } })
 }
 
 /** Restart provenance merged into the task result and parent payload, even after a later Continue. */
@@ -270,8 +344,8 @@ internal object SubAgentContinuation {
 
         override fun classify(toolName: String, taskReadOnly: Boolean): ToolRetrySafety = when {
             !taskReadOnly -> ToolRetrySafety.TASK_NOT_READ_ONLY
-            toolName in safeRetryTools -> ToolRetrySafety.SAFE_RETRY
             toolName in sideEffectingTools -> ToolRetrySafety.SIDE_EFFECTING
+            toolName in safeRetryTools -> ToolRetrySafety.SAFE_RETRY
             else -> ToolRetrySafety.UNKNOWN_TOOL
         }
     }

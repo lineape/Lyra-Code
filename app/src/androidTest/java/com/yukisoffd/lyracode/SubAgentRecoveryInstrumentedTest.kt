@@ -10,12 +10,15 @@ import android.net.Uri
 import android.os.Environment
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.yukisoffd.lyracode.ai.FAILED_PARTIAL_ASSISTANT_KEY
+import com.yukisoffd.lyracode.ai.LOCAL_REQUEST_ERROR_KEY
 import com.yukisoffd.lyracode.data.*
 import com.yukisoffd.lyracode.workspace.NativeFileManager
 import com.yukisoffd.lyracode.workspace.TextBackupStore
 import com.yukisoffd.lyracode.workspace.WorkspaceManager
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONObject
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
@@ -122,6 +125,58 @@ class SubAgentRecoveryInstrumentedTest {
         ConversationStore(isolated).use { store ->
             assertEquals(15, store.readableDatabase.version)
             assertEquals("keep after rejected downgrade", store.message(message)?.content)
+        }
+    }
+
+    @Test fun failedPartialRewriteWritesBothRowsWithDurableMarkerInOneTransaction() = withDatabase { isolated, _ ->
+        ConversationStore(isolated).use { store ->
+            val conversation = store.createConversation("test", "test")
+            val partial = store.addMessage(conversation, "assistant", "partial text", profileId = "p", model = "m")
+            val failedPartialRaw = JSONObject()
+                .put("role", "assistant")
+                .put("content", "partial text")
+                .put(FAILED_PARTIAL_ASSISTANT_KEY, true)
+                .toString()
+            val localErrorRaw = JSONObject()
+                .put("role", "assistant")
+                .put("content", "Request interrupted: network error")
+                .put(LOCAL_REQUEST_ERROR_KEY, true)
+                .toString()
+            val errorId = store.rewriteFailedPartialAndAppendLocalError(
+                partialMessageId = partial,
+                conversationId = conversation,
+                failedPartialRaw = failedPartialRaw,
+                localErrorContent = "Request interrupted: network error",
+                localErrorRaw = localErrorRaw,
+                profileId = "p",
+                model = "m",
+            )
+            assertTrue(errorId > partial)
+            val messages = store.messages(conversation)
+            assertEquals(2, messages.size)
+            assertEquals(partial, messages[0].id)
+            assertTrue(JSONObject(messages[0].rawJson!!).optBoolean(FAILED_PARTIAL_ASSISTANT_KEY))
+            assertEquals(errorId, messages[1].id)
+            assertTrue(JSONObject(messages[1].rawJson!!).optBoolean(LOCAL_REQUEST_ERROR_KEY))
+        }
+    }
+
+    @Test fun failedPartialRewriteRollsBackWhenTargetRowIsMissing() = withDatabase { isolated, _ ->
+        ConversationStore(isolated).use { store ->
+            val conversation = store.createConversation("test", "test")
+            val before = store.messages(conversation).size
+            assertThrows(IllegalStateException::class.java) {
+                store.rewriteFailedPartialAndAppendLocalError(
+                    partialMessageId = 999_999L,
+                    conversationId = conversation,
+                    failedPartialRaw = "{}",
+                    localErrorContent = "Request interrupted",
+                    localErrorRaw = "{}",
+                    profileId = "p",
+                    model = "m",
+                )
+            }
+            assertEquals(before, store.messages(conversation).size)
         }
     }
 

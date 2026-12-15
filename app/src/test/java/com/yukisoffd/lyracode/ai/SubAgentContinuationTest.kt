@@ -495,6 +495,7 @@ class SubAgentContinuationTest {
         assertEquals(SUB_AGENT_READ_ONLY_TOOLS, SUB_AGENT_ALLOWED_TOOLS - SUB_AGENT_WORKSPACE_MUTATION_TOOLS)
         assertEquals(SUB_AGENT_READ_ONLY_TOOLS, policy.safeRetryTools)
         assertTrue(SUB_AGENT_WORKSPACE_MUTATION_TOOLS.all { it in SUB_AGENT_ALLOWED_TOOLS })
+        assertTrue(SUB_AGENT_WORKSPACE_MUTATION_TOOLS.all { it in policy.sideEffectingTools })
         policy.safeRetryTools.forEach { name ->
             assertEquals(
                 name,
@@ -529,6 +530,68 @@ class SubAgentContinuationTest {
         assertEquals(SubAgentContinuation.Reason.AGENT_MISMATCH, modelMismatch?.reason)
         assertTrue(modelMismatch?.detail.orEmpty().contains("profile-a/model-a"))
         assertTrue(modelMismatch?.detail.orEmpty().contains("profile-a/model-b"))
+    }
+
+    @Test
+    fun `continuation assignment fails closed for missing profiles and mismatched models`() {
+        assertEquals(
+            ContinuationAssignment.Continue("model-a"),
+            decideContinuationAssignment("profile-a", "model-a", true, "profile-a", "model-a", true, "model-a"),
+        )
+        assertEquals(
+            ContinuationAssignment.Continue("model-a"),
+            decideContinuationAssignment("profile-a", "model-a", true, "profile-a", "model-a", true, ""),
+        )
+        val mismatch = decideContinuationAssignment("profile-a", "model-a", true, "profile-a", "model-a", true, "model-b")
+        assertEquals(SubAgentContinuation.Reason.AGENT_MISMATCH, (mismatch as ContinuationAssignment.Restart).outcome.reason)
+
+        val missingExisting = decideContinuationAssignment("profile-a", "model-a", false, "profile-a", "model-a", true, "model-a")
+        val missingExistingRestart = missingExisting as ContinuationAssignment.Restart
+        assertEquals(SubAgentContinuation.Reason.PROFILE_MISSING, missingExistingRestart.outcome.reason)
+        assertTrue(missingExistingRestart.outcome.detail.contains("original child's model profile 'profile-a'"))
+
+        val missingAssigned = decideContinuationAssignment("profile-a", "model-a", true, "profile-b", "model-b", false, "model-b")
+        val missingAssignedRestart = missingAssigned as ContinuationAssignment.Restart
+        assertEquals(SubAgentContinuation.Reason.PROFILE_MISSING, missingAssignedRestart.outcome.reason)
+        assertTrue(missingAssignedRestart.outcome.detail.contains("assigned sub-agent model profile 'profile-b'"))
+
+        val bothMissing = decideContinuationAssignment("profile-a", "model-a", false, "profile-b", "model-b", false, "model-b")
+        val bothMissingRestart = bothMissing as ContinuationAssignment.Restart
+        assertEquals(SubAgentContinuation.Reason.PROFILE_MISSING, bothMissingRestart.outcome.reason)
+        assertTrue(bothMissingRestart.outcome.detail.contains("original child's model profile 'profile-a'"))
+    }
+
+    @Test
+    fun `a whitespace-only reissued task keeps the stored-row prompt identity through restart and death`() {
+        val storedRow = row(0, "research files", child = 200, status = SubAgentTaskStatus.RUNNING).copy(
+            expectedOutput = "out",
+            capabilityHint = "hint",
+        )
+        val reissued = SubAgentResume.RequestedTask(
+            index = 0,
+            text = "  research files  ",
+            readOnly = true,
+            expectedOutput = " out ",
+            capabilityHint = " hint ",
+        )
+        val restart = SubAgentContinuation.Outcome.Restart(
+            SubAgentContinuation.Reason.DIFFERENT_TASK_PROMPT,
+            "unsafe saved history",
+        )
+        val planned = plan(listOf(storedRow), listOf(reissued), mapOf(0 to restart))!!
+        assertTrue(planned.actions[0] is SubAgentResume.Action.Restart)
+
+        val storedPrompt = buildSubAgentTaskPrompt(storedRow.taskText, storedRow.capabilityHint, storedRow.expectedOutput)
+        val reissuedPrompt = buildSubAgentTaskPrompt(reissued.text, reissued.capabilityHint, reissued.expectedOutput)
+        assertFalse(storedPrompt == reissuedPrompt)
+
+        // The replacement child is created from the stored-row fields, and after death the same
+        // stored-row fields match its saved user prompt instead of restarting forever.
+        val replacement = storedRow.copy(childConversationId = 201, status = SubAgentTaskStatus.RUNNING)
+        val replacementPrompt = buildSubAgentTaskPrompt(replacement.taskText, replacement.capabilityHint, replacement.expectedOutput)
+        assertEquals(storedPrompt, replacementPrompt)
+        val afterDeath = analyze(listOf(message(1, "user", replacementPrompt)), expectedPrompt = storedPrompt)
+        assertTrue(afterDeath is SubAgentContinuation.Outcome.Resume)
     }
 
     @Test

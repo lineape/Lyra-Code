@@ -233,6 +233,16 @@ class SubAgentReplayInstrumentedTest {
         assertEquals("parent-done", taskResult.getString("result"))
         assertEquals(1, result.getJSONArray("restarted_task_indexes").getInt(0))
         assertTrue(result.getJSONObject("restart_reasons").has("1"))
+        store.readableDatabase.rawQuery(
+            "SELECT previous_child_conversation_id, restart_reason_code, restart_reason" +
+                " FROM sub_agent_tasks WHERE parent_conversation_id=? AND batch_id=?",
+            arrayOf(parent.toString(), batchId),
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(oldChild, cursor.getLong(0))
+            assertEquals("agent_mismatch", cursor.getString(1))
+            assertTrue(cursor.getString(2).contains("old-model"))
+        }
         assertNull(store.openSubAgentBatch(parent))
     }
 

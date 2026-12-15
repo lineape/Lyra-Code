@@ -29,11 +29,47 @@ internal object SubAgentResume {
     )
 
     sealed interface Action {
-        /** Re-use the stored result in this child conversation. */
-        data class Reuse(val childConversationId: Long) : Action
+        /**
+         * Re-use the stored result in this child conversation. When [cleanupAfterMessageId] is
+         * set, trailing saved artifacts after that message are discarded and the child is marked
+         * idle before reading the result (a completed answer that still had a partial tail, or a
+         * child killed after its final answer but before its idle status was saved).
+         */
+        data class Reuse(
+            val childConversationId: Long,
+            val cleanupAfterMessageId: Long? = null,
+        ) : Action
 
-        /** Run the task now. */
+        /** Run the task now in a new child conversation. */
         data object Run : Action
+
+        /**
+         * Continue the unfinished read-only task in its original child conversation from the
+         * safe saved boundary in [outcome].
+         */
+        data class Continue(
+            val childConversationId: Long,
+            val outcome: SubAgentContinuation.Outcome.Resume,
+        ) : Action
+
+        /**
+         * Continuation was unsafe but no potentially side-effecting tool call was left
+         * unresolved, so start a fresh child and report [outcome.reason] in the task result.
+         */
+        data class Restart(
+            val previousChildConversationId: Long,
+            val outcome: SubAgentContinuation.Outcome.Restart,
+        ) : Action
+
+        /**
+         * Continuation is blocked because one or more interrupted tool calls may have run
+         * without their result being saved and are not safe to retry. Do not replay or restart;
+         * return the visible uncertainty for confirmation.
+         */
+        data class ContinuationBlocked(
+            val childConversationId: Long,
+            val outcome: SubAgentContinuation.Outcome.Blocked,
+        ) : Action
 
         /** Never re-run: the child may have written files. Report the paths and any `.bak`. */
         data class InterruptedWrite(
@@ -44,7 +80,12 @@ internal object SubAgentResume {
 
     data class Plan(val batchId: String, val actions: Map<Int, Action>) {
         val reusedIndices: List<Int> = actions.filterValues { it is Action.Reuse }.keys.sorted()
-        val runIndices: List<Int> = actions.filterValues { it is Action.Run }.keys.sorted()
+        val runIndices: List<Int> = actions.filterValues {
+            it is Action.Run || it is Action.Continue || it is Action.Restart
+        }.keys.sorted()
+        val continuedIndices: List<Int> = actions.filterValues { it is Action.Continue }.keys.sorted()
+        val restartedIndices: List<Int> = actions.filterValues { it is Action.Restart }.keys.sorted()
+        val blockedIndices: List<Int> = actions.filterValues { it is Action.ContinuationBlocked }.keys.sorted()
         val interruptedIndices: List<Int> = actions.filterValues { it is Action.InterruptedWrite }.keys.sorted()
     }
 
@@ -82,6 +123,14 @@ internal object SubAgentResume {
      * result never reached the parent" case. A write task whose child is not in that set is
      * never re-run: the interrupted write beats reuse. [backupPaths] are the workspace-relative
      * `.bak` paths that exist right now.
+     *
+     * [continuations] maps an unfinished read-only task index to the safe-boundary decision
+     * built from that child's saved history. A safe decision continues the original child
+     * conversation; a history that already ends in a finished answer is reused; an unsafe but
+     * replay-safe history restarts explicitly with its reason; a history with a potentially
+     * side-effecting missing tool result is blocked for confirmation instead of replayed.
+     * When no decision is supplied for an unfinished read-only child (only unit-test callers
+     * that do not exercise continuation), the task runs as before.
      */
     fun plan(
         batchId: String,
@@ -91,6 +140,7 @@ internal object SubAgentResume {
         requested: List<RequestedTask>,
         reusableChildIds: Set<Long> = emptySet(),
         backupPaths: Set<String> = emptySet(),
+        continuations: Map<Int, SubAgentContinuation.Outcome> = emptyMap(),
     ): Plan? {
         if (storedUserMessageId != currentUserMessageId) return null
         val ordered = stored.sortedBy { it.index }
@@ -103,7 +153,20 @@ internal object SubAgentResume {
                 row.childConversationId > 0 && row.childConversationId in reusableChildIds ->
                     Action.Reuse(row.childConversationId)
                 row.childConversationId == 0L -> Action.Run
-                task.readOnly -> Action.Run
+                task.readOnly -> when (val continuation = continuations[task.index]) {
+                    is SubAgentContinuation.Outcome.Resume ->
+                        Action.Continue(row.childConversationId, continuation)
+                    is SubAgentContinuation.Outcome.Finished ->
+                        Action.Reuse(
+                            row.childConversationId,
+                            cleanupAfterMessageId = continuation.assistantMessageId,
+                        )
+                    is SubAgentContinuation.Outcome.Restart ->
+                        Action.Restart(row.childConversationId, continuation)
+                    is SubAgentContinuation.Outcome.Blocked ->
+                        Action.ContinuationBlocked(row.childConversationId, continuation)
+                    null -> Action.Run
+                }
                 else -> Action.InterruptedWrite(
                     writePaths = row.writePaths,
                     backupPaths = backupPathsFor(row.writePaths, backupPaths, batchId),

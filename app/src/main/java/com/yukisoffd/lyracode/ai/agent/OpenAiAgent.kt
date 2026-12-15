@@ -2880,7 +2880,11 @@ class OpenAiAgent(
             onStatus(context.getString(R.string.status_sub_agent_resuming, plan.reusedIndices.size, tasks.size))
         }
         val actions = plan?.actions ?: tasks.indices.associateWith { SubAgentResume.Action.Run }
-        val runIndices = actions.filterValues { it is SubAgentResume.Action.Run }.keys.sorted()
+        val runIndices = actions.filterValues {
+            it is SubAgentResume.Action.Run ||
+                it is SubAgentResume.Action.Continue ||
+                it is SubAgentResume.Action.Restart
+        }.keys.sorted()
         subAgentRuns.begin(parentConversationId)
         subAgentRunStateChanged?.invoke()
         try {
@@ -2928,9 +2932,27 @@ class OpenAiAgent(
             tasks.forEachIndexed { index, task ->
                 currentCoroutineContext().ensureActive()
                 results[index] = when (val action = actions.getValue(index)) {
-                    is SubAgentResume.Action.Reuse -> reusedSubAgentResult(index, task, action.childConversationId)
+                    is SubAgentResume.Action.Reuse -> {
+                        action.cleanupAfterMessageId?.let {
+                            conversationStore.deleteMessagesAfter(action.childConversationId, it)
+                            conversationStore.setConversationMeta(
+                                action.childConversationId,
+                                status = ConversationStore.STATUS_IDLE,
+                            )
+                        }
+                        reusedSubAgentResult(index, task, action.childConversationId)
+                    }
                     is SubAgentResume.Action.InterruptedWrite -> interruptedSubAgentResult(index, task, assignments[index], action)
-                    SubAgentResume.Action.Run -> null
+                    is SubAgentResume.Action.ContinuationBlocked -> {
+                        conversationStore.setSubAgentTaskStatus(
+                            parentConversationId,
+                            batchId,
+                            index,
+                            SubAgentTaskStatus.INTERRUPTED,
+                        )
+                        blockedContinuationSubAgentResult(index, task, assignments[index], action)
+                    }
+                    is SubAgentResume.Action.Continue, is SubAgentResume.Action.Restart, SubAgentResume.Action.Run -> null
                 }
                 if (results[index] != null) progress.finished(index)
             }
@@ -2947,6 +2969,7 @@ class OpenAiAgent(
                         tasks = tasks,
                         agentConfig = assignments[index],
                         owner = owners.getValue(index),
+                        action = actions.getValue(index),
                         onStatus = { status ->
                             if (currentCoroutineContext().isActive) {
                                 emit(statusFormatter.format(
@@ -2991,26 +3014,65 @@ class OpenAiAgent(
                 .put("results", ordered)
             if (plan != null) {
                 val timing = SubAgentResume.resumeTiming(interruptedAtMillis, System.currentTimeMillis())
+                val continuedIndexes = results.indices.filter { results[it]?.optBoolean("continued") == true }
+                val restartedIndexes = results.indices.filter { results[it]?.optBoolean("restarted") == true }
+                val blockedIndexes = results.indices.filter { results[it]?.optBoolean("continuation_blocked") == true }
+                val restartReasons = JSONObject().apply {
+                    restartedIndexes.forEach { index ->
+                        put((index + 1).toString(), results[index]?.optString("restart_reason").orEmpty())
+                    }
+                }
+                val blockedReasons = JSONObject().apply {
+                    blockedIndexes.forEach { index ->
+                        put((index + 1).toString(), results[index]?.optString("continuation_reason").orEmpty())
+                    }
+                }
                 payload.put("resumed", true)
                 SubAgentResume.resumeTimingFields(timing).forEach { (key, value) -> payload.put(key, value) }
                 payload
                     .put("reused_task_indexes", JSONArray(plan.reusedIndices.map { it + 1 }))
+                    .put("continued_task_indexes", JSONArray(continuedIndexes.map { it + 1 }))
+                    .put("restarted_task_indexes", JSONArray(restartedIndexes.map { it + 1 }))
+                    .put("blocked_task_indexes", JSONArray(blockedIndexes.map { it + 1 }))
                     .put("interrupted_task_indexes", JSONArray(plan.interruptedIndices.map { it + 1 }))
-                    .put(
-                        "resume_note",
-                        "This batch resumed after an interruption. Tasks in reused_task_indexes returned their " +
-                            "stored results and were not run again. Tasks in interrupted_task_indexes were NOT " +
-                            "re-run because they may have changed files; check each write path and its backup " +
-                            "before continuing. Every write replaces a path's .bak, so a .bak holds at most the " +
-                            "state before the latest write and can predate this task. If the app died while a " +
-                            ".bak was being written, that .bak can be partial. A path whose write was " +
-                            "interrupted keeps a copy that later writes never replace at " +
-                            "<path>.<batch>.interrupted.bak, where <batch> is the batch named in " +
-                            "backup_paths. That copy is only as complete as the .bak it was made from, so " +
-                            "compare any backup with the current file before restoring it. An empty " +
-                            "backup_paths list proves nothing, and delete_file_or_folder, rename_move and " +
-                            "create_folder make no backup. " + SubAgentResume.resumeTimingNote(timing),
-                    )
+                if (restartedIndexes.isNotEmpty()) payload.put("restart_reasons", restartReasons)
+                if (blockedIndexes.isNotEmpty()) payload.put("blocked_reasons", blockedReasons)
+                payload.put(
+                    "resume_note",
+                    "This batch resumed after an interruption. Tasks in reused_task_indexes returned their " +
+                        "stored results and were not run again. " +
+                        (if (continuedIndexes.isNotEmpty()) {
+                            "Tasks in continued_task_indexes continued their original child conversation from " +
+                                "the last safe saved boundary and kept their saved completed tool results. "
+                        } else {
+                            ""
+                        }) +
+                        "Tasks in interrupted_task_indexes were NOT re-run because they may have changed files; " +
+                        "check each write path and its backup before continuing. Every write replaces a path's " +
+                        ".bak, so a .bak holds at most the state before the latest write and can predate this " +
+                        "task. If the app died while a .bak was being written, that .bak can be partial. A path " +
+                        "whose write was interrupted keeps a copy that later writes never replace at " +
+                        "<path>.<batch>.interrupted.bak, where <batch> is the batch named in " +
+                        "backup_paths. That copy is only as complete as the .bak it was made from, so " +
+                        "compare any backup with the current file before restoring it. An empty " +
+                        "backup_paths list proves nothing, and delete_file_or_folder, rename_move and " +
+                        "create_folder make no backup. " +
+                        (if (restartedIndexes.isNotEmpty()) {
+                            "Tasks in restarted_task_indexes were restarted in new child conversations because " +
+                                "continuation was unsafe; each result's restart_reason_code and restart_reason " +
+                                "record why its saved child history was not continued. "
+                        } else {
+                            ""
+                        }) +
+                        (if (blockedIndexes.isNotEmpty()) {
+                            "Tasks in blocked_task_indexes were NOT restarted or replayed because an interrupted " +
+                                "tool call may have completed without a saved result and is not safe to retry; " +
+                                "requires_confirmation is true and uncertain_tool_calls names the operation(s). "
+                        } else {
+                            ""
+                        }) +
+                        SubAgentResume.resumeTimingNote(timing),
+                )
             }
             if (abandonedWriteTasks.isNotEmpty()) {
                 payload
@@ -3072,6 +3134,13 @@ class OpenAiAgent(
         val reusable = batch.tasks.mapNotNull { row ->
             row.childConversationId.takeIf { it > 0 && childProducedResult(it) }
         }.toSet()
+        val continuations = buildMap {
+            batch.tasks.forEach { row ->
+                if (row.childConversationId > 0 && row.readOnly && row.childConversationId !in reusable) {
+                    put(row.index, analyzeSubAgentContinuation(row))
+                }
+            }
+        }
         val backupPaths = batch.tasks
             .flatMap { row ->
                 row.writePaths.flatMap { path ->
@@ -3091,7 +3160,46 @@ class OpenAiAgent(
             requested = requested,
             reusableChildIds = reusable,
             backupPaths = backupPaths,
+            continuations = continuations,
         )
+    }
+
+    /**
+     * Reads the unfinished read-only child's saved conversation without changing it and asks the
+     * pure continuation seam for the last safe boundary. Store or parsing failures fail closed:
+     * the task restarts explicitly with the reason instead of guessing at saved history.
+     */
+    private fun analyzeSubAgentContinuation(row: SubAgentTaskRecord): SubAgentContinuation.Outcome {
+        val childId = row.childConversationId
+        return try {
+            val conversation = conversationStore.conversation(childId)
+                ?: return SubAgentContinuation.Outcome.Restart(
+                    SubAgentContinuation.Reason.MISSING_CHILD_CONVERSATION,
+                    "The original child conversation $childId no longer exists.",
+                )
+            if (conversation.mode != ConversationStore.MODE_SUBAGENT) {
+                return SubAgentContinuation.Outcome.Restart(
+                    SubAgentContinuation.Reason.WRONG_CONVERSATION_MODE,
+                    "Conversation $childId is not a sub-agent conversation (mode '${conversation.mode}').",
+                )
+            }
+            SubAgentContinuation.analyze(
+                messages = conversationStore.messages(childId),
+                taskReadOnly = row.readOnly,
+                expectedPrompt = buildSubAgentPrompt(
+                    taskText = row.taskText,
+                    capabilityHint = row.capabilityHint,
+                    expectedOutput = row.expectedOutput,
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            SubAgentContinuation.Outcome.Restart(
+                SubAgentContinuation.Reason.ANALYSIS_FAILED,
+                "Saved child history could not be analyzed: ${error.message.orEmpty().ifBlank { error.toString() }}",
+            )
+        }
     }
 
     /** A child that returned normally is idle with a non-blank assistant answer; see [SubAgentResume.childFinished]. */
@@ -3152,6 +3260,49 @@ class OpenAiAgent(
             )
     }
 
+    private fun blockedContinuationSubAgentResult(
+        index: Int,
+        task: SubAgentTask,
+        agentConfig: SubAgentConfig,
+        action: SubAgentResume.Action.ContinuationBlocked,
+    ): JSONObject {
+        val outcome = action.outcome
+        val uncertain = JSONArray()
+        outcome.uncertainToolCalls.forEach { call ->
+            uncertain.put(
+                JSONObject()
+                    .put("id", call.id)
+                    .put("name", call.name)
+                    .put("safety", call.safety.code)
+                    .put("detail", call.detail),
+            )
+        }
+        return JSONObject()
+            .put("index", index + 1)
+            .put("agent", agentConfig.name)
+            .put("task", task.task)
+            .put("read_only", task.readOnly)
+            .put("write_paths", JSONArray(task.writePaths))
+            .put("capability_hint", task.capabilityHint)
+            .put("expected_output", task.expectedOutput)
+            .put("status", SubAgentTaskStatus.INTERRUPTED)
+            .put("interrupted", true)
+            .put("continued", false)
+            .put("restarted", false)
+            .put("continuation_blocked", true)
+            .put("requires_confirmation", true)
+            .put("previous_child_conversation_id", action.childConversationId)
+            .put("continuation_reason_code", outcome.reason.code)
+            .put("continuation_reason", outcome.detail)
+            .put("uncertain_tool_calls", uncertain)
+            .put(
+                "error",
+                "Continuation was unsafe and the task was NOT restarted. ${outcome.detail} " +
+                    "The saved child conversation was left unchanged; confirm whether to retry before calling " +
+                    "run_sub_agents for this task again.",
+            )
+    }
+
     /** The backups that exist right now: the batch's interrupted-write copies first, then the ordinary `.bak`. */
     private fun existingBackups(row: SubAgentTaskRecord): List<String> =
         row.writePaths
@@ -3183,21 +3334,72 @@ class OpenAiAgent(
         agentConfig: SubAgentConfig,
         owner: SubAgentWriteOwner,
         onStatus: suspend (String) -> Unit,
+        action: SubAgentResume.Action = SubAgentResume.Action.Run,
     ): JSONObject {
         val task = tasks[index]
         onStatus("")
-        val profile = settings.profiles().firstOrNull { it.id == agentConfig.profileId }
+        val assignedProfile = settings.profiles().firstOrNull { it.id == agentConfig.profileId }
+        var continuationPlan: SubAgentContinuation.Outcome.Resume? = null
+        var continuationChildId: Long? = null
+        var continuationProfile: ApiProfile? = null
+        var continuationModel: String? = null
+        var fallbackRestart: SubAgentContinuation.Outcome.Restart? =
+            (action as? SubAgentResume.Action.Restart)?.outcome
+        var previousChildId: Long? = (action as? SubAgentResume.Action.Restart)?.previousChildConversationId
+        if (action is SubAgentResume.Action.Continue) {
+            val childId = action.childConversationId
+            val existing = conversationStore.conversation(childId)
+            when {
+                existing == null -> {
+                    previousChildId = childId
+                    fallbackRestart = SubAgentContinuation.Outcome.Restart(
+                        SubAgentContinuation.Reason.MISSING_CHILD_CONVERSATION,
+                        "The original child conversation $childId no longer exists.",
+                    )
+                }
+                existing.mode != ConversationStore.MODE_SUBAGENT -> {
+                    previousChildId = childId
+                    fallbackRestart = SubAgentContinuation.Outcome.Restart(
+                        SubAgentContinuation.Reason.WRONG_CONVERSATION_MODE,
+                        "Conversation $childId is not a sub-agent conversation (mode '${existing.mode}').",
+                    )
+                }
+                else -> {
+                    val existingProfile = settings.profiles().firstOrNull { it.id == existing.profileId }
+                    if (existingProfile == null) {
+                        previousChildId = childId
+                        fallbackRestart = SubAgentContinuation.Outcome.Restart(
+                            SubAgentContinuation.Reason.PROFILE_MISSING,
+                            "The original child's model profile '${existing.profileId}' no longer exists.",
+                        )
+                    } else {
+                        continuationPlan = action.outcome
+                        continuationChildId = childId
+                        continuationProfile = existingProfile
+                        continuationModel = existing.model.ifBlank {
+                            agentConfig.model.ifBlank { existingProfile.selectedModel }
+                        }
+                    }
+                }
+            }
+        }
+        val profile = continuationProfile ?: assignedProfile
         if (profile == null) {
             conversationStore.setSubAgentTaskStatus(parentConversationId, batchId, index, SubAgentTaskStatus.FAILED)
             return subAgentError(index, agentConfig, task, "Model profile does not exist: ${agentConfig.profileId}")
         }
-        val model = agentConfig.model.ifBlank { profile.selectedModel }
-        val childConversationId = conversationStore.createConversation(
-            profileId = profile.id,
-            model = model,
-            title = "子代理 ${index + 1}: ${task.task.take(32)}",
-            mode = ConversationStore.MODE_SUBAGENT,
-        )
+        val model = continuationModel ?: agentConfig.model.ifBlank { profile.selectedModel }
+        val continuing = continuationPlan != null && continuationChildId != null
+        val childConversationId = if (continuing) {
+            continuationChildId!!
+        } else {
+            conversationStore.createConversation(
+                profileId = profile.id,
+                model = model,
+                title = "子代理 ${index + 1}: ${task.task.take(32)}",
+                mode = ConversationStore.MODE_SUBAGENT,
+            )
+        }
         conversationStore.attachSubAgentTaskChild(parentConversationId, batchId, index, childConversationId)
         val normalizedWritePaths = task.writePaths
             .map(subAgentWriteCoordinator::normalizeWorkspacePath)
@@ -3216,7 +3418,44 @@ class OpenAiAgent(
             // idle only after the final message, so idle then means finished and running means
             // the child was interrupted before it could produce an answer.
             conversationStore.setConversationMeta(childConversationId, status = ConversationStore.STATUS_RUNNING)
-            conversationStore.addMessage(childConversationId, "user", prompt, profileId = profile.id, model = model)
+            var retainedToolResults = 0
+            var retainedTurns = 0
+            var droppedSavedMessages = 0
+            val replayedToolCalls = mutableListOf<String>()
+            if (continuing) {
+                val plan = continuationPlan!!
+                retainedToolResults = plan.retainedToolResults
+                retainedTurns = plan.retainedAssistantToolCallTurns
+                droppedSavedMessages = plan.droppedMessages.size
+                // Discard only trailing artifacts (partial stream text, failed-turn text and
+                // local errors) that the pure planner proved were after the safe boundary.
+                if (plan.droppedMessages.isNotEmpty()) {
+                    conversationStore.deleteMessagesAfter(childConversationId, plan.boundaryMessageId)
+                }
+                if (plan.needsTaskPrompt) {
+                    conversationStore.addMessage(childConversationId, "user", prompt, profileId = profile.id, model = model)
+                }
+                // Re-run only the unanswered tool calls that the explicit read-only retry
+                // policy proved safe. Every saved completed tool result stays untouched, and a
+                // cancellation before the result row lands leaves the call unanswered for the
+                // next Continue instead of duplicating it.
+                for (call in plan.pendingToolCalls) {
+                    currentCoroutineContext().ensureActive()
+                    val output = executeTool(childConversationId, call) { toolStatus -> onStatus(toolStatus) }
+                    currentCoroutineContext().ensureActive()
+                    conversationStore.addMessage(
+                        childConversationId,
+                        "tool",
+                        PendingToolCallReplay.storedOutput(call.name, output, MAX_TOOL_RESULT_CHARS),
+                        profileId = profile.id,
+                        model = model,
+                        toolCallId = call.id,
+                    )
+                    replayedToolCalls += call.name
+                }
+            } else {
+                conversationStore.addMessage(childConversationId, "user", prompt, profileId = profile.id, model = model)
+            }
             runLoop(
                 childConversationId,
                 profile,
@@ -3235,7 +3474,7 @@ class OpenAiAgent(
                 assistant != null -> SubAgentTaskStatus.COMPLETED
                 else -> SubAgentTaskStatus.FAILED
             }
-            return JSONObject()
+            val result = JSONObject()
                 .put("index", index + 1)
                 .put("agent", agentConfig.name)
                 .put("profile_id", profile.id)
@@ -3247,6 +3486,24 @@ class OpenAiAgent(
                 .put("expected_output", task.expectedOutput)
                 .put("result", assistant?.content.orEmpty())
                 .put("status", conversationStore.conversation(childConversationId)?.status ?: "unknown")
+            if (continuing) {
+                result
+                    .put("continued", true)
+                    .put("continued_child_conversation_id", childConversationId)
+                    .put("retained_tool_results", retainedToolResults)
+                    .put("retained_assistant_tool_call_turns", retainedTurns)
+                    .put("dropped_saved_messages", droppedSavedMessages)
+                    .put("replayed_tool_calls", JSONArray(replayedToolCalls))
+            }
+            fallbackRestart?.let { restart ->
+                result
+                    .put("continued", false)
+                    .put("restarted", true)
+                    .put("restart_reason_code", restart.reason.code)
+                    .put("restart_reason", restart.detail)
+                    .put("prior_child_conversation_id", previousChildId ?: childConversationId)
+            }
+            return result
         } catch (cancelled: CancellationException) {
             // A cancelled child is interrupted, not failed: the resume must not treat its
             // partial conversation as a finished task.
@@ -3330,18 +3587,8 @@ class OpenAiAgent(
         return leastUsedAgents[taskIndex % leastUsedAgents.size]
     }
 
-    private fun buildSubAgentPrompt(task: SubAgentTask): String {
-        val payload = JSONObject()
-            .put("task", task.task)
-            .put("capability_hint", task.capabilityHint.ifBlank { "Determine automatically" })
-            .put(
-                "expected_output",
-                task.expectedOutput.ifBlank {
-                    "Provide conclusions, evidence, risks, and relevant file results for the parent model to verify and integrate."
-                },
-            )
-        return "LYRA_SUB_AGENT_TASK_JSON_V2\n${stableJson(payload)}"
-    }
+    private fun buildSubAgentPrompt(task: SubAgentTask): String =
+        buildSubAgentTaskPrompt(task.task, task.capabilityHint, task.expectedOutput)
 
     private fun subAgentError(index: Int, agent: SubAgentConfig, task: SubAgentTask, error: String): JSONObject {
         return JSONObject()

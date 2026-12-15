@@ -105,6 +105,8 @@ internal fun JSONObject.toolCallIds(): Set<String> {
 
 internal fun sanitizeAssistantRaw(raw: JSONObject) {
     if (raw.optString("role") != "assistant") return
+    // Internal recovery markers never belong in a provider request body.
+    raw.remove(FAILED_PARTIAL_ASSISTANT_KEY)
     if (raw.has("content") && !raw.isNull("content")) {
         raw.put("content", cleanGeneratedText(raw.optString("content")))
     }

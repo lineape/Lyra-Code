@@ -83,9 +83,6 @@ internal object SubAgentResume {
         val runIndices: List<Int> = actions.filterValues {
             it is Action.Run || it is Action.Continue || it is Action.Restart
         }.keys.sorted()
-        val continuedIndices: List<Int> = actions.filterValues { it is Action.Continue }.keys.sorted()
-        val restartedIndices: List<Int> = actions.filterValues { it is Action.Restart }.keys.sorted()
-        val blockedIndices: List<Int> = actions.filterValues { it is Action.ContinuationBlocked }.keys.sorted()
         val interruptedIndices: List<Int> = actions.filterValues { it is Action.InterruptedWrite }.keys.sorted()
     }
 

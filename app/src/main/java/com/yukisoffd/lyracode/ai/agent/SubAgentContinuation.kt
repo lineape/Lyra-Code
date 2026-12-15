@@ -1,7 +1,127 @@
 package com.yukisoffd.lyracode.ai
 
 import com.yukisoffd.lyracode.data.ChatMessage
+import com.yukisoffd.lyracode.data.SubAgentTaskRecord
 import org.json.JSONObject
+
+/** Marks an assistant message rewritten from a failed partial stream before the local error is saved. */
+internal const val FAILED_PARTIAL_ASSISTANT_KEY = "_lyra_failed_partial_assistant"
+
+/**
+ * The sub-agent tool allowlists shared by the execution gate and the continuation retry policy.
+ * A new allowed tool is not replay-safe until it is intentionally classified; unknown tools fail
+ * closed as [SubAgentContinuation.ToolRetrySafety.UNKNOWN_TOOL].
+ */
+internal val SUB_AGENT_ALLOWED_TOOLS: Set<String> = setOf(
+    "list_directory",
+    "read_file",
+    "read_file_lines",
+    "write_file",
+    "edit_file",
+    "append_file",
+    "create_folder",
+    "delete_file_or_folder",
+    "rename_move",
+    "global_list_directory",
+    "global_read_file",
+    "global_read_file_lines",
+    "search_files",
+    "global_search_files",
+    "get_file_info",
+    "list_skill_files",
+    "read_skill_file",
+    "web_search",
+    "read_web_page",
+    "mark_web_sources",
+    "get_current_time",
+    "get_current_location",
+    "get_device_hardware_info",
+    "list_installed_apps",
+    "get_mini_server_status",
+    "read_mini_server_logs",
+    "list_ssh_servers",
+    "list_webdav_servers",
+    "webdav_list",
+    "webdav_search",
+    "list_file_transfer_servers",
+    "file_transfer_list",
+    "file_transfer_search",
+)
+
+internal val SUB_AGENT_WORKSPACE_MUTATION_TOOLS: Set<String> = setOf(
+    "write_file",
+    "edit_file",
+    "append_file",
+    "create_folder",
+    "delete_file_or_folder",
+    "rename_move",
+)
+
+/** The read-only sub-agent tool set; only these names are replay-safe for read-only continuation. */
+internal val SUB_AGENT_READ_ONLY_TOOLS: Set<String> =
+    SUB_AGENT_ALLOWED_TOOLS - SUB_AGENT_WORKSPACE_MUTATION_TOOLS
+
+internal fun ChatMessage.isFailedPartialAssistantMessage(): Boolean {
+    if (role != "assistant") return false
+    val raw = rawJson?.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return false
+    return raw.optBoolean(FAILED_PARTIAL_ASSISTANT_KEY, false)
+}
+
+/**
+ * Rejects continuing an original child under a profile/model other than the one now assigned.
+ * Returns an explicit restart decision on mismatch, or null when the identity still matches.
+ */
+internal fun continuationIdentityMismatch(
+    existingProfileId: String,
+    existingModel: String,
+    assignedProfileId: String,
+    assignedModel: String,
+): SubAgentContinuation.Outcome.Restart? {
+    if (existingProfileId == assignedProfileId && existingModel == assignedModel) return null
+    return SubAgentContinuation.Outcome.Restart(
+        SubAgentContinuation.Reason.AGENT_MISMATCH,
+        "The original child used profile/model '$existingProfileId/$existingModel', but this task is assigned " +
+            "to '$assignedProfileId/$assignedModel'; the task was restarted instead of continuing under a " +
+            "different model assignment.",
+    )
+}
+
+/** Restart provenance merged into the task result and parent payload, even after a later Continue. */
+internal data class RestartProvenance(
+    val previousChildConversationId: Long,
+    val reasonCode: String,
+    val reason: String,
+)
+
+/**
+ * Prefers a restart decided in this run; otherwise returns the provenance already persisted on the
+ * row. A replacement child that later continues or is reused therefore keeps the restart explicit.
+ */
+internal fun resolveRestartProvenance(
+    local: SubAgentContinuation.Outcome.Restart?,
+    localPreviousChildId: Long?,
+    stored: SubAgentTaskRecord?,
+): RestartProvenance? {
+    if (local != null) {
+        return RestartProvenance(
+            previousChildConversationId = localPreviousChildId ?: 0L,
+            reasonCode = local.reason.code,
+            reason = local.detail,
+        )
+    }
+    if (stored == null) return null
+    if (stored.previousChildConversationId <= 0L &&
+        stored.restartReasonCode.isBlank() &&
+        stored.restartReason.isBlank()
+    ) {
+        return null
+    }
+    return RestartProvenance(
+        previousChildConversationId = stored.previousChildConversationId,
+        reasonCode = stored.restartReasonCode,
+        reason = stored.restartReason,
+    )
+}
 
 /**
  * The exact prompt a child conversation starts with. Kept beside the continuation seam so a
@@ -70,6 +190,9 @@ internal object SubAgentContinuation {
         INCOMPLETE_EARLIER_TOOL_TURN("incomplete_earlier_tool_turn"),
         EMPTY_ASSISTANT_ANSWER("empty_assistant_answer"),
         UNSAFE_TOOL_RETRY("unsafe_tool_retry"),
+        TASK_NOT_READ_ONLY("task_not_read_only"),
+        AGENT_MISMATCH("agent_mismatch"),
+        DUPLICATE_TOOL_CALL_ID("duplicate_tool_call_id"),
         ANALYSIS_FAILED("analysis_failed"),
     }
 
@@ -97,35 +220,7 @@ internal object SubAgentContinuation {
      * Every mutation tool, shell/SSH/email/config action and unknown tool name is not replay-safe.
      */
     internal object ReadOnlyToolRetryPolicy : ToolRetryPolicy {
-        val safeRetryTools: Set<String> = setOf(
-            "list_directory",
-            "read_file",
-            "read_file_lines",
-            "global_list_directory",
-            "global_read_file",
-            "global_read_file_lines",
-            "search_files",
-            "global_search_files",
-            "get_file_info",
-            "list_skill_files",
-            "read_skill_file",
-            "web_search",
-            "read_web_page",
-            "mark_web_sources",
-            "get_current_time",
-            "get_current_location",
-            "get_device_hardware_info",
-            "list_installed_apps",
-            "get_mini_server_status",
-            "read_mini_server_logs",
-            "list_ssh_servers",
-            "list_webdav_servers",
-            "webdav_list",
-            "webdav_search",
-            "list_file_transfer_servers",
-            "file_transfer_list",
-            "file_transfer_search",
-        )
+        val safeRetryTools: Set<String> = SUB_AGENT_READ_ONLY_TOOLS
 
         val sideEffectingTools: Set<String> = setOf(
             "write_file",
@@ -254,6 +349,14 @@ internal object SubAgentContinuation {
         expectedPrompt: String = "",
         policy: ToolRetryPolicy = ReadOnlyToolRetryPolicy,
     ): Outcome {
+        if (!taskReadOnly) {
+            return Outcome.Blocked(
+                reason = Reason.TASK_NOT_READ_ONLY,
+                detail = "Only read-only tasks can continue from saved child history. A non-read-only task " +
+                    "was NOT replayed or restarted; interrupted writes stay in the interrupted-write report.",
+                uncertainToolCalls = emptyList(),
+            )
+        }
         val cleaned = stripTrailingArtifacts(messages)
         val kept = cleaned.messages
         if (kept.isEmpty()) {
@@ -287,6 +390,7 @@ internal object SubAgentContinuation {
         var retainedToolCallTurns = 0
         var previousAssistantCompleted = false
         var completedAssistantId: Long? = null
+        val seenToolCallIds = mutableSetOf<String>()
 
         fun uncertainFor(calls: List<ToolCall>): List<UncertainToolCall> = calls.mapNotNull { call ->
             val safety = policy.classify(call.name, taskReadOnly)
@@ -425,8 +529,16 @@ internal object SubAgentContinuation {
                             cleaned.dropped,
                         )
                     }
+                    if (raw.optBoolean(FAILED_PARTIAL_ASSISTANT_KEY, false)) {
+                        return Outcome.Restart(
+                            Reason.PARTIAL_ASSISTANT_IN_HISTORY,
+                            "Saved child history contains a failed partial assistant message in the middle; " +
+                                "only a trailing failed partial can be discarded safely.",
+                            cleaned.dropped,
+                        )
+                    }
                     val role = raw.optString("role")
-                    if (role.isNotBlank() && role != "assistant") {
+                    if (role != "assistant") {
                         return Outcome.Restart(
                             Reason.MALFORMED_ASSISTANT_MESSAGE,
                             "A saved assistant message declares role '$role' instead of 'assistant'.",
@@ -446,6 +558,16 @@ internal object SubAgentContinuation {
                         previousAssistantCompleted = true
                         completedAssistantId = message.id
                     } else {
+                        val duplicate = calls.firstOrNull { it.id in seenToolCallIds }
+                        if (duplicate != null) {
+                            return Outcome.Restart(
+                                Reason.DUPLICATE_TOOL_CALL_ID,
+                                "Saved child history reuses tool call id '${duplicate.id}' in a later assistant turn; " +
+                                    "refusing to send ambiguous tool history.",
+                                cleaned.dropped,
+                            )
+                        }
+                        seenToolCallIds += calls.map { it.id }
                         previousAssistantCompleted = false
                         completedAssistantId = null
                         pending = PendingGroup(calls)
@@ -539,6 +661,11 @@ internal object SubAgentContinuation {
                 }
                 continue
             }
+            if (message.isFailedPartialAssistantMessage()) {
+                droppedRev += DroppedMessage(message.id, DroppedKind.FAILED_PARTIAL_ASSISTANT)
+                end--
+                continue
+            }
             if (message.rawJson.isNullOrBlank()) {
                 val kind = if (message.content.isBlank() && message.thinking.isBlank()) {
                     DroppedKind.EMPTY_ASSISTANT_PLACEHOLDER
@@ -559,8 +686,8 @@ internal object SubAgentContinuation {
         return try {
             val raw = JSONObject(text)
             if (raw.optBoolean(LOCAL_REQUEST_ERROR_KEY, false)) return false
-            val role = raw.optString("role")
-            if (role.isNotBlank() && role != "assistant") return false
+            if (raw.optBoolean(FAILED_PARTIAL_ASSISTANT_KEY, false)) return false
+            if (raw.optString("role") != "assistant") return false
             PendingToolCallReplay.parseToolCalls(raw) == null
         } catch (_: Exception) {
             false

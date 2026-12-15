@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import com.yukisoffd.lyracode.R
+import com.yukisoffd.lyracode.ai.FAILED_PARTIAL_ASSISTANT_KEY
 import com.yukisoffd.lyracode.workspace.UploadedFileManager
 import com.yukisoffd.lyracode.workspace.externalizeInlineAttachmentDataUrls
 import com.yukisoffd.lyracode.workspace.inlineLocalAttachmentDataUrls
@@ -259,6 +260,9 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
         if (oldVersion < 12) createUsageTokenIndex(db)
         if (oldVersion < 13) createSubAgentTaskTable(db)
         if (oldVersion in 13 until 14) db.execSQL(SubAgentTaskSchema.UPGRADE_13_TO_14)
+        if (oldVersion in 13 until 15) {
+            SubAgentTaskSchema.UPGRADE_14_TO_15.forEach { db.execSQL(it) }
+        }
     }
 
     fun createConversation(
@@ -335,8 +339,21 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
         }
     }
 
-    fun attachSubAgentTaskChild(parentConversationId: Long, batchId: String, index: Int, childConversationId: Long) {
+    fun attachSubAgentTaskChild(
+        parentConversationId: Long,
+        batchId: String,
+        index: Int,
+        childConversationId: Long,
+        previousChildConversationId: Long = 0L,
+        restartReasonCode: String = "",
+        restartReason: String = "",
+    ) {
         updateSubAgentTask(parentConversationId, batchId, index) {
+            if (previousChildConversationId > 0L) {
+                put("previous_child_conversation_id", previousChildConversationId)
+                put("restart_reason_code", restartReasonCode)
+                put("restart_reason", restartReason)
+            }
             put("child_conversation_id", childConversationId)
             put("status", SubAgentTaskStatus.RUNNING)
         }
@@ -511,6 +528,9 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
         batchId = getString(SUB_AGENT_TASK_BATCH_ID).orEmpty(),
         preferredAgent = getString(SUB_AGENT_TASK_PREFERRED_AGENT).orEmpty(),
         updatedAt = getLong(SUB_AGENT_TASK_UPDATED_AT),
+        previousChildConversationId = getLong(SUB_AGENT_TASK_PREVIOUS_CHILD_CONVERSATION_ID),
+        restartReasonCode = getString(SUB_AGENT_TASK_RESTART_REASON_CODE).orEmpty(),
+        restartReason = getString(SUB_AGENT_TASK_RESTART_REASON).orEmpty(),
     )
 
     fun createConversationBranch(
@@ -1739,6 +1759,7 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
 
     private fun sanitizeAssistantRaw(raw: JSONObject) {
         if (raw.optString("role") != "assistant") return
+        raw.remove(FAILED_PARTIAL_ASSISTANT_KEY)
         if (raw.has("content") && !raw.isNull("content")) {
             raw.put("content", cleanGeneratedText(raw.optString("content")))
         }
@@ -1796,6 +1817,9 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
             "preferred_agent",
             "tool_call_id",
             "updated_at",
+            "previous_child_conversation_id",
+            "restart_reason_code",
+            "restart_reason",
         )
         private const val SUB_AGENT_TASK_INDEX = 0
         private const val SUB_AGENT_TASK_TEXT = 1
@@ -1810,5 +1834,8 @@ class ConversationStore(private val appContext: Context, inMemory: Boolean = fal
         private const val SUB_AGENT_TASK_PREFERRED_AGENT = 10
         private const val SUB_AGENT_TASK_TOOL_CALL_ID = 11
         private const val SUB_AGENT_TASK_UPDATED_AT = 12
+        private const val SUB_AGENT_TASK_PREVIOUS_CHILD_CONVERSATION_ID = 13
+        private const val SUB_AGENT_TASK_RESTART_REASON_CODE = 14
+        private const val SUB_AGENT_TASK_RESTART_REASON = 15
     }
 }

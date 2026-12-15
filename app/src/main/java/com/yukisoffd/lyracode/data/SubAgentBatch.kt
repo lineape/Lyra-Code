@@ -31,6 +31,10 @@ data class SubAgentTaskRecord(
     val preferredAgent: String = "",
     /** The row's last write, in epoch milliseconds; a resume reports it as the interruption time. */
     val updatedAt: Long = 0L,
+    /** Durable restart provenance: the replaced child and why continuation was unsafe. */
+    val previousChildConversationId: Long = 0L,
+    val restartReasonCode: String = "",
+    val restartReason: String = "",
 )
 
 /**
@@ -78,7 +82,7 @@ data class OpenSubAgentBatch(
  * a device only: the repo has no Robolectric, and Android's SQLite is unavailable on the JVM.
  */
 internal object SubAgentTaskSchema {
-    const val DATABASE_VERSION = 14
+    const val DATABASE_VERSION = 15
 
     const val CREATE_TABLE = """
         CREATE TABLE IF NOT EXISTS sub_agent_tasks (
@@ -86,6 +90,9 @@ internal object SubAgentTaskSchema {
             batch_id TEXT NOT NULL,
             task_index INTEGER NOT NULL,
             child_conversation_id INTEGER NOT NULL DEFAULT 0,
+            previous_child_conversation_id INTEGER NOT NULL DEFAULT 0,
+            restart_reason_code TEXT NOT NULL DEFAULT '',
+            restart_reason TEXT NOT NULL DEFAULT '',
             task_text TEXT NOT NULL,
             write_paths TEXT NOT NULL DEFAULT '[]',
             read_only INTEGER NOT NULL DEFAULT 0,
@@ -107,4 +114,11 @@ internal object SubAgentTaskSchema {
 
     /** Adds the parent tool call id that a replay of the saved call needs. */
     const val UPGRADE_13_TO_14 = "ALTER TABLE sub_agent_tasks ADD COLUMN tool_call_id TEXT NOT NULL DEFAULT ''"
+
+    /** Adds durable fallback-restart provenance so a later Continue keeps the restart explicit. */
+    val UPGRADE_14_TO_15: List<String> = listOf(
+        "ALTER TABLE sub_agent_tasks ADD COLUMN previous_child_conversation_id INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sub_agent_tasks ADD COLUMN restart_reason_code TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE sub_agent_tasks ADD COLUMN restart_reason TEXT NOT NULL DEFAULT ''",
+    )
 }

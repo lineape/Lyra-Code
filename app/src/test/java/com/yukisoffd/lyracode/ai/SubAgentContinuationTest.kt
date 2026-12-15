@@ -247,10 +247,28 @@ class SubAgentContinuationTest {
         assertEquals("future_tool", unknownCall.name)
 
         val writable = analyze(unknown, taskReadOnly = false) as SubAgentContinuation.Outcome.Blocked
-        assertEquals(
-            SubAgentContinuation.ToolRetrySafety.TASK_NOT_READ_ONLY,
-            writable.uncertainToolCalls.single().safety,
+        assertEquals(SubAgentContinuation.Reason.TASK_NOT_READ_ONLY, writable.reason)
+        assertTrue(writable.uncertainToolCalls.isEmpty())
+    }
+
+    @Test
+    fun `a non-read-only task never resumes or finishes from any saved history shape`() {
+        val histories = listOf(
+            emptyList(),
+            listOf(message(1, "user", "task prompt")),
+            listOf(message(1, "user", "task prompt"), message(2, "assistant", "half")),
+            listOf(
+                message(1, "user", "task prompt"),
+                assistantToolCalls(2, Triple("a", "read_file", "{}")),
+                toolResult(3, "a"),
+            ),
+            listOf(message(1, "user", "task prompt"), assistantAnswer(2, "completed answer")),
         )
+        histories.forEach { messages ->
+            val outcome = analyze(messages, taskReadOnly = false)
+            assertTrue("expected Blocked for ${messages.map { it.role }}", outcome is SubAgentContinuation.Outcome.Blocked)
+            assertEquals(SubAgentContinuation.Reason.TASK_NOT_READ_ONLY, (outcome as SubAgentContinuation.Outcome.Blocked).reason)
+        }
     }
 
     @Test
@@ -332,8 +350,41 @@ class SubAgentContinuationTest {
             ),
         )
         assertEquals(
+            SubAgentContinuation.Reason.MALFORMED_ASSISTANT_MESSAGE,
+            reason(
+                listOf(
+                    prompt,
+                    message(
+                        2,
+                        "assistant",
+                        rawJson = JSONObject().put("content", "missing role")
+                            .put("tool_calls", JSONArray().put(JSONObject().put("id", "a").put("function", JSONObject().put("name", "read_file").put("arguments", "{}"))))
+                            .toString(),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(
+            SubAgentContinuation.Reason.MALFORMED_ASSISTANT_MESSAGE,
+            reason(
+                listOf(
+                    prompt,
+                    message(2, "assistant", rawJson = JSONObject().put("content", "no role").toString()),
+                ),
+            ),
+        )
+        assertEquals(
+            SubAgentContinuation.Reason.MALFORMED_ASSISTANT_MESSAGE,
+            reason(
+                listOf(
+                    prompt,
+                    message(2, "assistant", rawJson = JSONObject().put("role", "").put("content", "blank role").toString()),
+                ),
+            ),
+        )
+        assertEquals(
             SubAgentContinuation.Reason.MALFORMED_TOOL_CALLS,
-            reason(listOf(prompt, message(2, "assistant", rawJson = "{\"tool_calls\":{}}"))),
+            reason(listOf(prompt, message(2, "assistant", rawJson = "{\"role\":\"assistant\",\"tool_calls\":{}}"))),
         )
         assertEquals(
             SubAgentContinuation.Reason.MALFORMED_TOOL_CALLS,
@@ -354,6 +405,43 @@ class SubAgentContinuationTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun `a failed partial marker is dropped instead of being treated as a completed answer`() {
+        val prompt = message(1, "user", "task prompt")
+        val markedPartial = message(
+            2,
+            "assistant",
+            "partial streamed answer",
+            JSONObject()
+                .put("role", "assistant")
+                .put("content", "partial streamed answer")
+                .put(FAILED_PARTIAL_ASSISTANT_KEY, true)
+                .toString(),
+        )
+        val trailing = analyze(listOf(prompt, markedPartial)) as SubAgentContinuation.Outcome.Resume
+        assertEquals(1L, trailing.boundaryMessageId)
+        assertTrue(trailing.pendingToolCalls.isEmpty())
+        assertEquals(
+            listOf(SubAgentContinuation.DroppedMessage(2, SubAgentContinuation.DroppedKind.FAILED_PARTIAL_ASSISTANT)),
+            trailing.droppedMessages,
+        )
+
+        val middle = analyze(listOf(prompt, markedPartial, assistantAnswer(3, "later")) ) as SubAgentContinuation.Outcome.Restart
+        assertEquals(SubAgentContinuation.Reason.PARTIAL_ASSISTANT_IN_HISTORY, middle.reason)
+    }
+
+    @Test
+    fun `a tool call id reused in a later turn restarts instead of replaying ambiguous history`() {
+        val messages = listOf(
+            message(1, "user", "task prompt"),
+            assistantToolCalls(2, Triple("a", "read_file", "{}")),
+            toolResult(3, "a"),
+            assistantToolCalls(4, Triple("a", "read_file", "{}")),
+        )
+        val restart = analyze(messages) as SubAgentContinuation.Outcome.Restart
+        assertEquals(SubAgentContinuation.Reason.DUPLICATE_TOOL_CALL_ID, restart.reason)
     }
 
     @Test
@@ -404,6 +492,9 @@ class SubAgentContinuationTest {
         val policy = SubAgentContinuation.ReadOnlyToolRetryPolicy
         assertTrue(policy.safeRetryTools.isNotEmpty())
         assertTrue((policy.safeRetryTools intersect policy.sideEffectingTools).isEmpty())
+        assertEquals(SUB_AGENT_READ_ONLY_TOOLS, SUB_AGENT_ALLOWED_TOOLS - SUB_AGENT_WORKSPACE_MUTATION_TOOLS)
+        assertEquals(SUB_AGENT_READ_ONLY_TOOLS, policy.safeRetryTools)
+        assertTrue(SUB_AGENT_WORKSPACE_MUTATION_TOOLS.all { it in SUB_AGENT_ALLOWED_TOOLS })
         policy.safeRetryTools.forEach { name ->
             assertEquals(
                 name,
@@ -427,6 +518,73 @@ class SubAgentContinuationTest {
             SubAgentContinuation.ToolRetrySafety.UNKNOWN_TOOL,
             policy.classify("future_tool", taskReadOnly = true),
         )
+    }
+
+    @Test
+    fun `continuation identity must match the freshly assigned profile and model`() {
+        assertNull(continuationIdentityMismatch("profile-a", "model-a", "profile-a", "model-a"))
+        val profileMismatch = continuationIdentityMismatch("profile-a", "model-a", "profile-b", "model-a")
+        assertEquals(SubAgentContinuation.Reason.AGENT_MISMATCH, profileMismatch?.reason)
+        val modelMismatch = continuationIdentityMismatch("profile-a", "model-a", "profile-a", "model-b")
+        assertEquals(SubAgentContinuation.Reason.AGENT_MISMATCH, modelMismatch?.reason)
+        assertTrue(modelMismatch?.detail.orEmpty().contains("profile-a/model-a"))
+        assertTrue(modelMismatch?.detail.orEmpty().contains("profile-a/model-b"))
+    }
+
+    @Test
+    fun `persisted restart provenance survives replacement child continuation or reuse`() {
+        val local = SubAgentContinuation.Outcome.Restart(
+            SubAgentContinuation.Reason.AGENT_MISMATCH,
+            "assignment changed",
+        )
+        val firstRun = resolveRestartProvenance(local, 200L, null)!!
+        assertEquals(200L, firstRun.previousChildConversationId)
+        assertEquals("agent_mismatch", firstRun.reasonCode)
+        assertEquals("assignment changed", firstRun.reason)
+
+        val storedRow = row(0, "research", child = 300).copy(
+            previousChildConversationId = firstRun.previousChildConversationId,
+            restartReasonCode = firstRun.reasonCode,
+            restartReason = firstRun.reason,
+        )
+        assertEquals(firstRun, resolveRestartProvenance(local = null, localPreviousChildId = null, stored = storedRow))
+        assertNull(resolveRestartProvenance(local = null, localPreviousChildId = null, stored = row(0, "research", child = 300)))
+
+        val requested = requested("research" to true)
+        val resume = SubAgentContinuation.Outcome.Resume(
+            boundaryMessageId = 9,
+            needsTaskPrompt = false,
+            pendingToolCalls = emptyList(),
+            retainedToolResults = 0,
+            retainedAssistantToolCallTurns = 0,
+            droppedMessages = emptyList(),
+        )
+        val continuedPlan = plan(listOf(storedRow), requested, mapOf(0 to resume))!!
+        assertEquals(SubAgentResume.Action.Continue(300, resume), continuedPlan.actions[0])
+        assertEquals(firstRun, resolveRestartProvenance(null, null, storedRow))
+
+        val finished = SubAgentContinuation.Outcome.Finished(
+            assistantMessageId = 60,
+            retainedToolResults = 0,
+            droppedMessages = emptyList(),
+        )
+        val reusedPlan = plan(listOf(storedRow), requested, mapOf(0 to finished))!!
+        assertEquals(SubAgentResume.Action.Reuse(300, cleanupAfterMessageId = 60), reusedPlan.actions[0])
+        assertEquals(firstRun, resolveRestartProvenance(null, null, storedRow))
+    }
+
+    @Test
+    fun `the failed partial marker never reaches provider history`() {
+        val raw = JSONObject()
+            .put("role", "assistant")
+            .put("content", "partial streamed answer")
+            .put(FAILED_PARTIAL_ASSISTANT_KEY, true)
+            .toString()
+        val marked = message(1, "assistant", "partial streamed answer", raw)
+        val prompt = marked.toPromptJson(routeVisualAttachments = false) { _, _, _ -> JSONObject() }
+        assertFalse(prompt.has(FAILED_PARTIAL_ASSISTANT_KEY))
+        assertEquals("assistant", prompt.getString("role"))
+        assertEquals("partial streamed answer", prompt.getString("content"))
     }
 
     @Test
@@ -463,7 +621,6 @@ class SubAgentContinuationTest {
         assertEquals(SubAgentResume.Action.Reuse(100), planned.actions[0])
         assertEquals(SubAgentResume.Action.Continue(200, resume), planned.actions[1])
         assertEquals(listOf(0), planned.reusedIndices)
-        assertEquals(listOf(1), planned.continuedIndices)
         assertEquals(listOf(1), planned.runIndices)
     }
 
@@ -519,8 +676,6 @@ class SubAgentContinuationTest {
         )!!
         assertEquals(SubAgentResume.Action.Restart(200, restart), planned.actions[0])
         assertEquals(SubAgentResume.Action.ContinuationBlocked(201, blocked), planned.actions[1])
-        assertEquals(listOf(0), planned.restartedIndices)
-        assertEquals(listOf(1), planned.blockedIndices)
         assertEquals(listOf(0), planned.runIndices)
     }
 

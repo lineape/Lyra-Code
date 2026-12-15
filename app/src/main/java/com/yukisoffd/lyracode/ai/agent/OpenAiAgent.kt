@@ -894,18 +894,22 @@ class OpenAiAgent(
                     activeAssistantId
                 }
                 else -> {
-                    conversationStore.updateMessage(
-                        activeAssistantId,
-                        rawJson = assistantRawMessage(failedMessage.content, failedMessage.thinking, emptyList()).toString(),
-                    )
-                    conversationStore.addMessage(
-                        conversationId,
-                        "assistant",
-                        finalError,
-                        profileId = profile.id,
-                        model = model,
-                        rawJson = localErrorRaw,
-                    )
+                    val failedPartialRaw = assistantRawMessage(
+                        failedMessage.content,
+                        failedMessage.thinking,
+                        emptyList(),
+                    ).put(FAILED_PARTIAL_ASSISTANT_KEY, true).toString()
+                    conversationStore.writableDatabase.transaction {
+                        conversationStore.updateMessage(activeAssistantId, rawJson = failedPartialRaw)
+                        conversationStore.addMessage(
+                            conversationId,
+                            "assistant",
+                            finalError,
+                            profileId = profile.id,
+                            model = model,
+                            rawJson = localErrorRaw,
+                        )
+                    }
                 }
             }
             onUpdate(ChatUpdate(finalError, "", finalError, errorMessageId))
@@ -2880,11 +2884,7 @@ class OpenAiAgent(
             onStatus(context.getString(R.string.status_sub_agent_resuming, plan.reusedIndices.size, tasks.size))
         }
         val actions = plan?.actions ?: tasks.indices.associateWith { SubAgentResume.Action.Run }
-        val runIndices = actions.filterValues {
-            it is SubAgentResume.Action.Run ||
-                it is SubAgentResume.Action.Continue ||
-                it is SubAgentResume.Action.Restart
-        }.keys.sorted()
+        val runIndices = plan?.runIndices ?: tasks.indices.toList()
         subAgentRuns.begin(parentConversationId)
         subAgentRunStateChanged?.invoke()
         try {
@@ -2940,7 +2940,12 @@ class OpenAiAgent(
                                 status = ConversationStore.STATUS_IDLE,
                             )
                         }
-                        reusedSubAgentResult(index, task, action.childConversationId)
+                        reusedSubAgentResult(
+                            index,
+                            task,
+                            action.childConversationId,
+                            openBatch?.tasks?.firstOrNull { it.index == index },
+                        )
                     }
                     is SubAgentResume.Action.InterruptedWrite -> interruptedSubAgentResult(index, task, assignments[index], action)
                     is SubAgentResume.Action.ContinuationBlocked -> {
@@ -3213,10 +3218,11 @@ class OpenAiAgent(
         index: Int,
         task: SubAgentTask,
         childConversationId: Long,
+        provenanceRow: SubAgentTaskRecord? = null,
     ): JSONObject {
         val conversation = conversationStore.conversation(childConversationId)
         val assistant = conversationStore.messages(childConversationId).lastOrNull { it.role == "assistant" }
-        return JSONObject()
+        val result = JSONObject()
             .put("index", index + 1)
             .put("agent", "unknown")
             .put("profile_id", conversation?.profileId.orEmpty())
@@ -3229,6 +3235,14 @@ class OpenAiAgent(
             .put("result", assistant?.content.orEmpty())
             .put("status", conversation?.status ?: "unknown")
             .put("reused", true)
+        resolveRestartProvenance(local = null, localPreviousChildId = null, stored = provenanceRow)?.let { provenance ->
+            result
+                .put("restarted", true)
+                .put("restart_reason_code", provenance.reasonCode)
+                .put("restart_reason", provenance.reason)
+                .put("prior_child_conversation_id", provenance.previousChildConversationId)
+        }
+        return result
     }
 
     private fun interruptedSubAgentResult(
@@ -3339,6 +3353,7 @@ class OpenAiAgent(
         val task = tasks[index]
         onStatus("")
         val assignedProfile = settings.profiles().firstOrNull { it.id == agentConfig.profileId }
+        val assignedModel = assignedProfile?.let { agentConfig.model.ifBlank { it.selectedModel } } ?: agentConfig.model
         var continuationPlan: SubAgentContinuation.Outcome.Resume? = null
         var continuationChildId: Long? = null
         var continuationProfile: ApiProfile? = null
@@ -3366,19 +3381,37 @@ class OpenAiAgent(
                 }
                 else -> {
                     val existingProfile = settings.profiles().firstOrNull { it.id == existing.profileId }
-                    if (existingProfile == null) {
-                        previousChildId = childId
-                        fallbackRestart = SubAgentContinuation.Outcome.Restart(
+                    val mismatch = when {
+                        existingProfile == null -> SubAgentContinuation.Outcome.Restart(
                             SubAgentContinuation.Reason.PROFILE_MISSING,
                             "The original child's model profile '${existing.profileId}' no longer exists.",
                         )
-                    } else {
+                        assignedProfile == null -> SubAgentContinuation.Outcome.Restart(
+                            SubAgentContinuation.Reason.PROFILE_MISSING,
+                            "The assigned sub-agent model profile '${agentConfig.profileId}' no longer exists; " +
+                                "the original child was not continued.",
+                        )
+                        else -> continuationIdentityMismatch(
+                            existing.profileId,
+                            existing.model,
+                            assignedProfile.id,
+                            assignedModel,
+                        )
+                    }
+                    if (mismatch == null && existingProfile != null && assignedProfile != null) {
                         continuationPlan = action.outcome
                         continuationChildId = childId
                         continuationProfile = existingProfile
                         continuationModel = existing.model.ifBlank {
                             agentConfig.model.ifBlank { existingProfile.selectedModel }
                         }
+                    } else {
+                        previousChildId = childId
+                        fallbackRestart = mismatch ?: SubAgentContinuation.Outcome.Restart(
+                            SubAgentContinuation.Reason.PROFILE_MISSING,
+                            "The assigned sub-agent model profile '${agentConfig.profileId}' no longer exists; " +
+                                "the original child was not continued.",
+                        )
                     }
                 }
             }
@@ -3386,10 +3419,21 @@ class OpenAiAgent(
         val profile = continuationProfile ?: assignedProfile
         if (profile == null) {
             conversationStore.setSubAgentTaskStatus(parentConversationId, batchId, index, SubAgentTaskStatus.FAILED)
-            return subAgentError(index, agentConfig, task, "Model profile does not exist: ${agentConfig.profileId}")
+            val error = subAgentError(index, agentConfig, task, "Model profile does not exist: ${agentConfig.profileId}")
+            fallbackRestart?.let { restart ->
+                error
+                    .put("continued", false)
+                    .put("restarted", false)
+                    .put("restart_reason_code", restart.reason.code)
+                    .put("restart_reason", restart.detail)
+                    .put("prior_child_conversation_id", previousChildId ?: 0L)
+            }
+            return error
         }
         val model = continuationModel ?: agentConfig.model.ifBlank { profile.selectedModel }
         val continuing = continuationPlan != null && continuationChildId != null
+        val storedBefore = conversationStore.openSubAgentBatch(parentConversationId)
+            ?.tasks?.firstOrNull { it.index == index }
         val childConversationId = if (continuing) {
             continuationChildId!!
         } else {
@@ -3400,7 +3444,19 @@ class OpenAiAgent(
                 mode = ConversationStore.MODE_SUBAGENT,
             )
         }
-        conversationStore.attachSubAgentTaskChild(parentConversationId, batchId, index, childConversationId)
+        val newRestartPrevious = fallbackRestart?.let { previousChildId ?: 0L }
+        val newRestartCode = fallbackRestart?.outcome?.reason?.code
+        val newRestartDetail = fallbackRestart?.outcome?.detail
+        val durableProvenance = resolveRestartProvenance(fallbackRestart, previousChildId, storedBefore)
+        conversationStore.attachSubAgentTaskChild(
+            parentConversationId,
+            batchId,
+            index,
+            childConversationId,
+            previousChildConversationId = newRestartPrevious ?: 0L,
+            restartReasonCode = newRestartCode.orEmpty(),
+            restartReason = newRestartDetail.orEmpty(),
+        )
         val normalizedWritePaths = task.writePaths
             .map(subAgentWriteCoordinator::normalizeWorkspacePath)
             .toSortedSet()
@@ -3494,14 +3550,15 @@ class OpenAiAgent(
                     .put("retained_assistant_tool_call_turns", retainedTurns)
                     .put("dropped_saved_messages", droppedSavedMessages)
                     .put("replayed_tool_calls", JSONArray(replayedToolCalls))
+            } else if (durableProvenance != null) {
+                result.put("continued", false)
             }
-            fallbackRestart?.let { restart ->
+            durableProvenance?.let { provenance ->
                 result
-                    .put("continued", false)
                     .put("restarted", true)
-                    .put("restart_reason_code", restart.reason.code)
-                    .put("restart_reason", restart.detail)
-                    .put("prior_child_conversation_id", previousChildId ?: childConversationId)
+                    .put("restart_reason_code", provenance.reasonCode)
+                    .put("restart_reason", provenance.reason)
+                    .put("prior_child_conversation_id", provenance.previousChildConversationId)
             }
             return result
         } catch (cancelled: CancellationException) {
@@ -4640,49 +4697,8 @@ class OpenAiAgent(
             "global_edit_file",
             "global_append_file",
         )
-        private val SUB_AGENT_ALLOWED_TOOLS = setOf(
-            "list_directory",
-            "read_file",
-            "read_file_lines",
-            "write_file",
-            "edit_file",
-            "append_file",
-            "create_folder",
-            "delete_file_or_folder",
-            "rename_move",
-            "global_list_directory",
-            "global_read_file",
-            "global_read_file_lines",
-            "search_files",
-            "global_search_files",
-            "get_file_info",
-            "list_skill_files",
-            "read_skill_file",
-            "web_search",
-            "read_web_page",
-            "mark_web_sources",
-            "get_current_time",
-            "get_current_location",
-            "get_device_hardware_info",
-            "list_installed_apps",
-            "get_mini_server_status",
-            "read_mini_server_logs",
-            "list_ssh_servers",
-            "list_webdav_servers",
-            "webdav_list",
-            "webdav_search",
-            "list_file_transfer_servers",
-            "file_transfer_list",
-            "file_transfer_search",
-        )
-        private val SUB_AGENT_WORKSPACE_MUTATION_TOOLS = setOf(
-            "write_file",
-            "edit_file",
-            "append_file",
-            "create_folder",
-            "delete_file_or_folder",
-            "rename_move",
-        )
+        // SUB_AGENT_ALLOWED_TOOLS and SUB_AGENT_WORKSPACE_MUTATION_TOOLS live beside the
+        // continuation retry policy so execution gating and replay safety share one source.
         private val UNSCOPED_WORKSPACE_MUTATION_TOOLS = setOf(
             "linux_gui",
             "run_command",
